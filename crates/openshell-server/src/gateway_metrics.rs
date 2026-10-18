@@ -45,6 +45,10 @@ pub const MUTATION_LOCK_TIMEOUTS_TOTAL: &str = "openshell_server_mutation_lock_t
 pub const MUTATION_LOCK_ERRORS_TOTAL: &str = "openshell_server_mutation_lock_errors_total";
 pub const PROVISIONING_DEADLINE_SKIPS_TOTAL: &str =
     "openshell_server_provisioning_deadline_skips_total";
+pub const SUPERVISOR_SESSION_REDIRECTS_TOTAL: &str =
+    "openshell_server_supervisor_session_redirects_total";
+pub const SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL: &str =
+    "openshell_server_supervisor_session_off_ring_admissions_total";
 // Histograms (explicit buckets, see BUCKETED_HISTOGRAMS)
 pub const RELAY_CLAIM_DURATION_SECONDS: &str = "openshell_server_relay_claim_duration_seconds";
 pub const PEER_REQUEST_DURATION_SECONDS: &str = "openshell_server_peer_request_duration_seconds";
@@ -148,6 +152,27 @@ impl RelayRejection {
         match self {
             Self::ReplicaCapacity => "replica_capacity",
             Self::SandboxCapacity => "sandbox_capacity",
+        }
+    }
+}
+
+/// Event that sent a supervisor session redirect: a supervisor connecting, or this replica
+/// shutting down. A stopping replica's connect-time redirects count as `Connect`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RedirectReason {
+    /// `ConnectSupervisor` answered the hello with a redirect instead of accepting the session.
+    Connect,
+    /// A stopping replica queued a redirect on an established session.
+    Shutdown,
+}
+
+impl RedirectReason {
+    pub const ALL: [Self; 2] = [Self::Connect, Self::Shutdown];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Connect => "connect",
+            Self::Shutdown => "shutdown",
         }
     }
 }
@@ -283,13 +308,15 @@ pub fn configure_exporter(builder: PrometheusBuilder) -> Result<PrometheusBuilde
 
 /// Install the process-wide recorder, then describe and zero-initialize the catalog. Call
 /// once, from `run_server`. `mutation_lock_connections` is the `PostgreSQL` lock pool size,
-/// `None` on a backend without a lock pool.
+/// `None` on a backend without a lock pool. `off_ring_admissions` is false on a gateway that
+/// coordinates a shared supervisor, which does not export the off-ring counter.
 pub fn install_global_recorder(
     prometheus: bool,
     otlp: Option<OtlpRecorder>,
     relay: RelayCapacity,
     database_backend: &'static str,
     mutation_lock_connections: Option<u32>,
+    off_ring_admissions: bool,
 ) -> anyhow::Result<Option<PrometheusHandle>> {
     if !prometheus && otlp.is_none() {
         return Ok(None);
@@ -314,17 +341,19 @@ pub fn install_global_recorder(
         (None, Some(otlp)) => metrics::set_global_recorder(otlp)?,
         (None, None) => {}
     }
-    describe_and_initialize(relay, database_backend, mutation_lock_connections);
+    describe_and_initialize(relay, database_backend, mutation_lock_connections, off_ring_admissions);
     Ok(handle)
 }
 
 /// Emit HELP metadata, create every fixed-label series at 0, and publish the relay caps and,
 /// with a lock pool, its size. An idle replica then exports 0 instead of "no data", which HPA
-/// and `rate()` need.
+/// and `rate()` need. `off_ring_admissions` gates the off-ring counter, which only a gateway
+/// that places supervisor sessions by ring exports.
 pub fn describe_and_initialize(
     relay: RelayCapacity,
     database_backend: &'static str,
     mutation_lock_connections: Option<u32>,
+    off_ring_admissions: bool,
 ) {
     crate::persistence::metrics::describe();
     describe_gauge!(
@@ -373,6 +402,21 @@ pub fn describe_and_initialize(
         Unit::Count,
         "Pending relay channels dropped because the supervisor did not connect back in time."
     );
+    describe_counter!(
+        SUPERVISOR_SESSION_REDIRECTS_TOTAL,
+        Unit::Count,
+        "Supervisor sessions redirected to the ring-preferred replica, counted when the redirect is sent at connect or queued at shutdown."
+    );
+    // Only gateways that place supervisor sessions by ring export this counter; a gateway
+    // coordinating a shared supervisor moves sessions from the host and would read a
+    // misleading 0, so it gets no series at all.
+    if off_ring_admissions {
+        describe_counter!(
+            SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL,
+            Unit::Count,
+            "Redirected supervisor sessions admitted although this replica's ring names another owner for the sandbox. Exported only on gateways that coordinate no shared supervisor."
+        );
+    }
     describe_counter!(
         SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL,
         Unit::Count,
@@ -474,6 +518,12 @@ pub fn describe_and_initialize(
         counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(0);
     }
     counter!(RELAY_EXPIRED_TOTAL).increment(0);
+    for reason in RedirectReason::ALL {
+        counter!(SUPERVISOR_SESSION_REDIRECTS_TOTAL, LABEL_REASON => reason.label()).increment(0);
+    }
+    if off_ring_admissions {
+        counter!(SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL).increment(0);
+    }
     for reason in ServiceDiscoveryReportFailure::ALL {
         counter!(SERVICE_DISCOVERY_REPORT_FAILURES_TOTAL, LABEL_REASON => reason.label())
             .increment(0);
@@ -571,6 +621,20 @@ pub fn record_supervisor_hosts(hosts: usize, most_instances: usize) {
 
 pub fn record_relay_rejected(reason: RelayRejection) {
     counter!(RELAY_REJECTED_TOTAL, LABEL_REASON => reason.label()).increment(1);
+}
+
+/// One supervisor session redirect, labeled by the step that sent it: `Connect` once the
+/// redirect is on the response stream, `Shutdown` once it is queued on the session.
+pub fn record_session_redirect(reason: RedirectReason) {
+    counter!(SUPERVISOR_SESSION_REDIRECTS_TOTAL, LABEL_REASON => reason.label()).increment(1);
+}
+
+/// A redirected supervisor session was admitted although this replica's ring names another
+/// owner for its sandbox. Recorded only after the session is accepted, and only on a gateway
+/// that places supervisor sessions by ring: one coordinating a shared supervisor does not
+/// export the series and never records it.
+pub fn record_off_ring_admission() {
+    counter!(SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL).increment(1);
 }
 
 pub fn record_service_discovery_report_failure(reason: ServiceDiscoveryReportFailure) {
@@ -774,106 +838,129 @@ mod tests {
 
     #[test]
     fn describe_and_initialize_exports_capacity_and_zero_series() {
-        let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, "postgres", Some(4));
+        for off_ring_admissions in [true, false] {
+            let metrics = MetricsCapture::install();
+            describe_and_initialize(
+                RelayCapacity { per_replica: 256 },
+                "postgres",
+                Some(4),
+                off_ring_admissions,
+            );
 
-        for (series, expected) in [
-            ("openshell_server_database_info{backend=\"postgres\"}", 1),
-            ("openshell_server_relay_pending_capacity", 256),
-            ("openshell_server_mutation_lock_connections_capacity", 4),
-            ("openshell_server_mutation_lock_connections_in_use", 0),
-            ("openshell_server_supervisor_sessions", 0),
-            ("openshell_server_supervisor_hosts", 0),
-            ("openshell_server_supervisor_host_instances_max", 0),
-            ("openshell_server_relay_pending", 0),
-            (
-                "openshell_server_relay_rejected_total{reason=\"replica_capacity\"}",
-                0,
-            ),
-            (
-                "openshell_server_relay_rejected_total{reason=\"sandbox_capacity\"}",
-                0,
-            ),
-            ("openshell_server_relay_expired_total", 0),
-            (
-                "openshell_server_service_discovery_report_failures_total{reason=\"rejected\"}",
-                0,
-            ),
-            (
-                "openshell_server_service_discovery_report_failures_total{reason=\"acceptance_timeout\"}",
-                0,
-            ),
-            (
-                "openshell_server_mutation_lock_timeouts_total{scope=\"global\"}",
-                0,
-            ),
-            (
-                "openshell_server_mutation_lock_timeouts_total{scope=\"workspace\"}",
-                0,
-            ),
-            (
-                "openshell_server_mutation_lock_timeouts_total{scope=\"sandbox\"}",
-                0,
-            ),
-            (
-                "openshell_server_mutation_lock_errors_total{scope=\"global\"}",
-                0,
-            ),
-            (
-                "openshell_server_mutation_lock_errors_total{scope=\"workspace\"}",
-                0,
-            ),
-            (
-                "openshell_server_mutation_lock_errors_total{scope=\"sandbox\"}",
-                0,
-            ),
-            (
-                "openshell_server_provisioning_deadline_skips_total{overdue=\"false\"}",
-                0,
-            ),
-            (
-                "openshell_server_provisioning_deadline_skips_total{overdue=\"true\"}",
-                0,
-            ),
-            ("openshell_warm_pool_claims_total{outcome=\"warm\"}", 0),
-            ("openshell_warm_pool_claims_total{outcome=\"cold\"}", 0),
-            ("openshell_warm_pool_claims_total{outcome=\"error\"}", 0),
-            ("openshell_warm_pool_spares{state=\"ready\"}", 0),
-            ("openshell_warm_pool_spares{state=\"pending\"}", 0),
-            ("openshell_warm_pool_spares{state=\"retiring\"}", 0),
-            ("openshell_warm_pool_suspended_pools", 0),
-        ] {
-            assert_eq!(metrics.value(series), Some(expected), "{series}");
-        }
-        for kind in ["ssh", "tcp"] {
-            for route in ["local", "peer"] {
+            for (series, expected) in [
+                ("openshell_server_database_info{backend=\"postgres\"}", 1),
+                ("openshell_server_relay_pending_capacity", 256),
+                ("openshell_server_mutation_lock_connections_capacity", 4),
+                ("openshell_server_mutation_lock_connections_in_use", 0),
+                ("openshell_server_supervisor_sessions", 0),
+                ("openshell_server_supervisor_hosts", 0),
+                ("openshell_server_supervisor_host_instances_max", 0),
+                ("openshell_server_relay_pending", 0),
+                (
+                    "openshell_server_relay_rejected_total{reason=\"replica_capacity\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_relay_rejected_total{reason=\"sandbox_capacity\"}",
+                    0,
+                ),
+                ("openshell_server_relay_expired_total", 0),
+                (
+                    "openshell_server_service_discovery_report_failures_total{reason=\"rejected\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_service_discovery_report_failures_total{reason=\"acceptance_timeout\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_mutation_lock_timeouts_total{scope=\"global\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_mutation_lock_timeouts_total{scope=\"workspace\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_mutation_lock_timeouts_total{scope=\"sandbox\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_mutation_lock_errors_total{scope=\"global\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_mutation_lock_errors_total{scope=\"workspace\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_mutation_lock_errors_total{scope=\"sandbox\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_provisioning_deadline_skips_total{overdue=\"false\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_provisioning_deadline_skips_total{overdue=\"true\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_supervisor_session_redirects_total{reason=\"connect\"}",
+                    0,
+                ),
+                (
+                    "openshell_server_supervisor_session_redirects_total{reason=\"shutdown\"}",
+                    0,
+                ),
+                ("openshell_warm_pool_claims_total{outcome=\"warm\"}", 0),
+                ("openshell_warm_pool_claims_total{outcome=\"cold\"}", 0),
+                ("openshell_warm_pool_claims_total{outcome=\"error\"}", 0),
+                ("openshell_warm_pool_spares{state=\"ready\"}", 0),
+                ("openshell_warm_pool_spares{state=\"pending\"}", 0),
+                ("openshell_warm_pool_spares{state=\"retiring\"}", 0),
+                ("openshell_warm_pool_suspended_pools", 0),
+            ] {
+                assert_eq!(metrics.value(series), Some(expected), "{series}");
+            }
+            // The off-ring counter exists only where the gateway places sessions by ring; a
+            // shared-supervisor gateway exports nothing rather than a misleading 0.
+            let off_ring_series = metrics.value(SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL);
+            assert_eq!(
+                off_ring_series,
+                off_ring_admissions.then_some(0),
+                "off_ring_admissions={off_ring_admissions}"
+            );
+            for kind in ["ssh", "tcp"] {
+                for route in ["local", "peer"] {
+                    let series = format!(
+                        "openshell_server_routed_request_attempts_total{{operation=\"relay\",route=\"{route}\",relay_kind=\"{kind}\",outcome=\"success\",grpc_code=\"ok\"}}"
+                    );
+                    assert_eq!(metrics.value(&series), Some(0), "{series}");
+                }
+            }
+            for operation in [
+                "report_provider_readiness",
+                "report_endpoint_status",
+                "get_sandbox_provider_status",
+            ] {
                 let series = format!(
-                    "openshell_server_routed_request_attempts_total{{operation=\"relay\",route=\"{route}\",relay_kind=\"{kind}\",outcome=\"success\",grpc_code=\"ok\"}}"
+                    "openshell_server_routed_request_attempts_total{{operation=\"{operation}\",route=\"peer\",relay_kind=\"none\",outcome=\"success\",grpc_code=\"ok\"}}"
                 );
                 assert_eq!(metrics.value(&series), Some(0), "{series}");
             }
-        }
-        for operation in [
-            "report_provider_readiness",
-            "report_endpoint_status",
-            "get_sandbox_provider_status",
-        ] {
-            let series = format!(
-                "openshell_server_routed_request_attempts_total{{operation=\"{operation}\",route=\"peer\",relay_kind=\"none\",outcome=\"success\",grpc_code=\"ok\"}}"
+            assert!(
+                metrics
+                    .render()
+                    .contains("# HELP openshell_server_supervisor_sessions ")
             );
-            assert_eq!(metrics.value(&series), Some(0), "{series}");
         }
-        assert!(
-            metrics
-                .render()
-                .contains("# HELP openshell_server_supervisor_sessions ")
-        );
     }
 
     #[test]
     fn database_info_uses_explicit_backend_independently_of_lock_pool() {
         let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, "test-backend", Some(4));
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "test-backend", Some(4), true);
         assert_eq!(
             metrics.value("openshell_server_database_info{backend=\"test-backend\"}"),
             Some(1)
@@ -891,7 +978,7 @@ mod tests {
     #[test]
     fn describe_and_initialize_without_a_lock_pool_omits_lock_connection_gauges() {
         let metrics = MetricsCapture::install();
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None, true);
 
         assert_eq!(
             metrics.value("openshell_server_database_info{backend=\"sqlite\"}"),
@@ -910,6 +997,68 @@ mod tests {
         );
     }
 
+    /// A gateway coordinating a shared supervisor never records off-ring admissions, so it must
+    /// not zero-initialize the series either: HELP, TYPE, and value all stay absent.
+    #[test]
+    fn describe_and_initialize_without_off_ring_admissions_omits_the_counter() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None, false);
+
+        assert_eq!(
+            metrics.value(SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL),
+            None
+        );
+        assert!(
+            !metrics
+                .render()
+                .contains(SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL)
+        );
+        assert_eq!(
+            metrics
+                .value("openshell_server_supervisor_session_redirects_total{reason=\"connect\"}"),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn placement_metrics_export_help_and_type_once_present() {
+        for off_ring_admissions in [true, false] {
+            let metrics = MetricsCapture::install();
+            describe_and_initialize(
+                RelayCapacity { per_replica: 256 },
+                "sqlite",
+                None,
+                off_ring_admissions,
+            );
+
+            let rendered = metrics.render();
+            assert!(
+                rendered.contains(&format!(
+                    "# HELP {} ",
+                    SUPERVISOR_SESSION_REDIRECTS_TOTAL
+                )),
+                "redirects HELP"
+            );
+            assert!(
+                rendered.contains(&format!(
+                    "# TYPE {} counter",
+                    SUPERVISOR_SESSION_REDIRECTS_TOTAL
+                )),
+                "redirects TYPE"
+            );
+            if off_ring_admissions {
+                let name = SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL;
+                assert!(rendered.contains(&format!("# HELP {name} ")), "{name} HELP");
+                assert!(
+                    rendered.contains(&format!("# TYPE {name} counter")),
+                    "{name} TYPE"
+                );
+            } else {
+                assert!(!rendered.contains(SUPERVISOR_SESSION_OFF_RING_ADMISSIONS_TOTAL));
+            }
+        }
+    }
+
     #[test]
     fn routed_attempts_have_seven_bounded_success_series_and_keep_counts_on_initialize() {
         let metrics = MetricsCapture::install();
@@ -919,7 +1068,7 @@ mod tests {
             }
         }
         RoutedRequestTimer::relay(RelayKind::Tcp, RelayRoute::Peer).finish(&Ok::<(), Status>(()));
-        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None);
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, "sqlite", None, true);
 
         for kind in ["ssh", "tcp"] {
             for route in ["local", "peer"] {
@@ -1037,7 +1186,7 @@ mod tests {
                     .with_reader(PeriodicReader::builder(exporter.clone()).build())
                     .build();
                 let recorder = otlp.then(|| OtlpRecorder::new(provider.meter("test"), OTLP_HISTOGRAM_BUCKETS));
-                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, "sqlite", None).unwrap();
+                let handle = install_global_recorder(prometheus, recorder, RelayCapacity { per_replica: 256 }, "sqlite", None, false).unwrap();
                 let requests = counter!("openshell_server_grpc_requests_total", "method" => "ListSandboxes", "code" => "0");
                 requests.increment(2);
                 requests.absolute(3);
