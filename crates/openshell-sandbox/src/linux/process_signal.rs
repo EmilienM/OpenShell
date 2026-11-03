@@ -300,7 +300,13 @@ mod tests {
     fn filtered_worker_cannot_signal_the_sandbox_through_a_tid() {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::spawn(move || {
-            let listener = crate::linux::seccomp_notify::install_workload_listener().unwrap();
+            // Signal mediation is independent of the socket-option policy; the
+            // filter only needs a nonempty deny table to install.
+            let listener = crate::linux::seccomp_notify::install_workload_listener(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .unwrap();
             sender.send(listener).unwrap();
             // SAFETY: gettid has no arguments; signal zero checks permission
             // without delivering a signal to the disposable test thread.
@@ -360,7 +366,11 @@ mod tests {
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         let target = u32::try_from(child).expect("child PID fits u32");
         let worker = std::thread::spawn(move || {
-            let listener = crate::linux::seccomp_notify::install_workload_listener().unwrap();
+            let listener = crate::linux::seccomp_notify::install_workload_listener(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .unwrap();
             sender.send(listener).unwrap();
             let info = queued_siginfo();
             // SAFETY: `info` outlives the kernel's copy; the worker blocks in
@@ -779,7 +789,11 @@ mod tests {
         let [read_fd, write_fd] = descriptors;
 
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start launcher");
+            crate::linux::workload_launcher::start(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .expect("start launcher");
         let child = launch_filtered_child(&launcher, move || self_signal_child(read_fd, write_fd));
         assert!(child > 0, "fork failed");
         // SAFETY: the child holds its own inherited descriptors.
@@ -834,7 +848,11 @@ mod tests {
         let [read_fd, write_fd] = descriptors;
 
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start launcher");
+            crate::linux::workload_launcher::start(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .expect("start launcher");
         let child =
             launch_filtered_child(&launcher, move || sibling_signal_child(read_fd, write_fd));
         assert!(child > 0, "fork failed");
@@ -902,7 +920,11 @@ mod tests {
         let [read_fd, write_fd] = descriptors;
 
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start launcher");
+            crate::linux::workload_launcher::start(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .expect("start launcher");
         let child = launch_filtered_child(&launcher, move || {
             self_queued_signal_child(read_fd, write_fd)
         });
@@ -952,7 +974,11 @@ mod tests {
     #[test]
     fn self_directed_signal_reports_native_delivery_errors() {
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start launcher");
+            crate::linux::workload_launcher::start(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .expect("start launcher");
         let child = launch_filtered_child(&launcher, || queue_limited_signal_child());
         assert!(child > 0, "fork failed");
 
@@ -1000,7 +1026,11 @@ mod tests {
         let target_pid = target.id();
 
         let (launcher, listener) =
-            crate::linux::workload_launcher::start().expect("start launcher");
+            crate::linux::workload_launcher::start(&[(
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+            )])
+            .expect("start launcher");
         let child = launch_filtered_child(&launcher, move || foreign_signal_child(target_pid));
         assert!(child > 0, "fork failed");
 
