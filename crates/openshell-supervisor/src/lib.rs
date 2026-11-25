@@ -28,6 +28,8 @@ pub mod metrics;
 mod otlp_relay;
 mod policy_runtime;
 mod process_activity;
+#[cfg(all(test, target_os = "linux"))]
+mod proc_census;
 mod provider_readiness;
 pub mod sandbox_instance_host;
 pub mod shared_host;
