@@ -7,6 +7,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use openshell_core::instance_tasks;
 use openshell_isolation_interface::contract::BackendError;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, LaunchTypeId, OcsfEvent, Process, ProcessActivityBuilder,
@@ -59,7 +60,10 @@ impl ProcessActivityRelay {
 
 pub fn start(source: ProcessEventSource) -> ProcessActivityRelay {
     let cursor = Arc::new(Mutex::new(Cursor::default()));
-    let task = tokio::spawn({
+    // The relay is adopted by the instance whose task starts it, so its events
+    // keep that instance's identity and reach its log stream; outside one it
+    // spawns plainly, as the dedicated supervisor's always did.
+    let task = instance_tasks::spawn({
         let source = source.clone();
         let cursor = cursor.clone();
         async move {

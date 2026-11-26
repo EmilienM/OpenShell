@@ -4,9 +4,9 @@
 #
 # Measure the cost of a shared supervisor at a given sandbox count.
 #
-# Deploys the Helm chart on a kind cluster created with the Podman provider,
-# overlays the shared supervisor pool limit so N sandboxes fit, creates N idle
-# sandboxes, and reads the supervisor's cost out of band: a
+# Deploys the Helm chart into a fresh namespace on a kind cluster created with
+# the Podman provider, overlays the shared supervisor pool limit so N sandboxes
+# fit, creates N idle sandboxes, and reads the supervisor's cost out of band: a
 # `kubectl debug --target=supervisor` container shares the supervisor's
 # process namespace and reads `/proc/1` directly, so the census needs no code
 # inside the supervisor process. Results are JSON under
@@ -33,6 +33,12 @@
 #   OPENSHELL_CENSUS_RESULTS_DIR            Results directory.
 #   OPENSHELL_E2E_KUBE_CONTEXT              Reuse this kubectl context instead of
 #                                           creating a kind cluster.
+#   OPENSHELL_E2E_KUBE_BUILD_IMAGES         Build the gateway, supervisor, and
+#                                           sandbox images from this checkout
+#                                           (default 1). With 0, the chart pulls
+#                                           OPENSHELL_REGISTRY (default
+#                                           ghcr.io/ai-openshell/openshell) at
+#                                           IMAGE_TAG (default latest).
 #   KIND_BIN                                kind binary (default `kind`); point it
 #                                           at a kind that is not on PATH.
 #   KIND_EXPERIMENTAL_PROVIDER              kind provider (default podman).
@@ -52,7 +58,17 @@ CLUSTER_KEPT=0
 CLUSTER_NAME=""
 KIND_BIN="${KIND_BIN:-kind}"
 KIND_LAUNCHER=()
-KIND_ON_PATH_DIR=""
+# Deploy state torn down by cleanup_deploy: the kubectl port-forward to the
+# gateway, the Helm release, and the temp dir holding the isolated CLI config
+# (including the client TLS key).
+PORTFORWARD_PID=""
+HELM_INSTALLED=0
+CENSUS_WORKDIR=""
+# The census owns one release in a fresh namespace, so a run never replaces or
+# removes a deployment that already exists on the target context.
+CENSUS_NAMESPACE=""
+CENSUS_NAMESPACE_CREATED=0
+CENSUS_RELEASE="openshell"
 # supervisor.pool.maxInstancesPerMember set by
 # deploy/helm/openshell/ci/values-supervisor-scale.yaml. The gateway refuses
 # creates past this count, so a larger run fails mid-way.
@@ -70,13 +86,35 @@ usage() {
 }
 
 cleanup_cluster() {
-  if [[ -n "${KIND_ON_PATH_DIR}" ]]; then
-    rm -rf "${KIND_ON_PATH_DIR}"
-  fi
   if [[ "${CLUSTER_CREATED}" == "1" && "${CLUSTER_KEPT}" != "1" ]]; then
     echo "Deleting kind cluster ${CLUSTER_NAME}..."
     "${KIND_LAUNCHER[@]+"${KIND_LAUNCHER[@]}"}" "${KIND_BIN}" delete cluster \
       --name "${CLUSTER_NAME}" || true
+  fi
+}
+
+# Tear down what run_outer deployed: the gateway port-forward, the Helm
+# release, its namespace, and the isolated CLI config dir. The kind cluster
+# itself stays; cleanup_cluster owns its lifecycle.
+cleanup_deploy() {
+  if [[ -n "${PORTFORWARD_PID}" ]]; then
+    kill "${PORTFORWARD_PID}" >/dev/null 2>&1 || true
+    wait "${PORTFORWARD_PID}" >/dev/null 2>&1 || true
+    PORTFORWARD_PID=""
+  fi
+  if [[ "${HELM_INSTALLED}" == "1" && -n "${OPENSHELL_E2E_KUBE_CONTEXT:-}" ]]; then
+    helm --kube-context "${OPENSHELL_E2E_KUBE_CONTEXT}" uninstall "${CENSUS_RELEASE}" \
+      --namespace "${CENSUS_NAMESPACE}" --wait --timeout 60s >/dev/null 2>&1 || true
+    HELM_INSTALLED=0
+  fi
+  if [[ "${CENSUS_NAMESPACE_CREATED}" == "1" && -n "${OPENSHELL_E2E_KUBE_CONTEXT:-}" ]]; then
+    kubectl --context "${OPENSHELL_E2E_KUBE_CONTEXT}" delete namespace \
+      "${CENSUS_NAMESPACE}" --wait=false >/dev/null 2>&1 || true
+    CENSUS_NAMESPACE_CREATED=0
+  fi
+  if [[ -n "${CENSUS_WORKDIR}" ]]; then
+    rm -rf "${CENSUS_WORKDIR}"
+    CENSUS_WORKDIR=""
   fi
 }
 
@@ -85,6 +123,172 @@ cleanup_cluster() {
 census_overlay() {
   printf '%s' \
     "${ROOT}/deploy/helm/openshell/ci/values-supervisor.yaml:${ROOT}/deploy/helm/openshell/ci/values-supervisor-scale.yaml:${ROOT}/deploy/helm/openshell/ci/values-tls-port-forward.yaml"
+}
+
+# Pick a free local TCP port for the gateway port-forward.
+census_pick_port() {
+  python3 -c 'import socket; s=socket.socket(); s.bind(("", 0)); print(s.getsockname()[1]); s.close()'
+}
+
+# Build the three chart images with a docker-compatible engine and load them
+# into the kind cluster behind the given context. Used when the census builds
+# its own images but the Podman prebuild path did not run (for example a kind
+# cluster on the Docker provider, or a pre-existing context).
+census_build_images() {
+  local engine="$1" registry="$2" tag="$3" results_dir="$4" context="$5"
+  local component kind_cluster
+
+  require_cmd "${engine}"
+  for component in gateway supervisor sandbox; do
+    CONTAINER_ENGINE="${engine}" IMAGE_REGISTRY="${registry}" IMAGE_TAG="${tag}" \
+      bash "${ROOT}/tasks/scripts/docker-build-image.sh" "${component}"
+  done
+  case "${context}" in
+    kind-*)
+      kind_cluster="${context#kind-}"
+      require_cmd "${KIND_BIN}"
+      for component in gateway supervisor sandbox; do
+        "${engine}" save -o "${results_dir}/${component}.tar" \
+          "${registry}/${component}:${tag}"
+        "${KIND_BIN}" load image-archive "${results_dir}/${component}.tar" \
+          --name "${kind_cluster}"
+        rm -f "${results_dir}/${component}.tar"
+      done
+      ;;
+    *)
+      echo "WARNING: context ${context} is not a kind cluster; the images were built but not loaded, so its nodes must already have ${registry}/{gateway,supervisor,sandbox}:${tag}" >&2
+      ;;
+  esac
+}
+
+# Deploy the chart with the census overlay layered on the skaffold values,
+# mirroring the deploy the removed e2e wrapper used to perform (#6583).
+census_deploy_chart() {
+  local context="$1" registry="$2" tag="$3"
+  local values_file
+  local -a values_args extra_files
+
+  values_args=(--values "${ROOT}/deploy/helm/openshell/ci/values-skaffold.yaml")
+  IFS=':' read -r -a extra_files <<<"${OPENSHELL_E2E_KUBE_EXTRA_VALUES}"
+  for values_file in "${extra_files[@]}"; do
+    [[ -n "${values_file}" ]] || continue
+    [[ "${values_file}" == /* ]] || values_file="${ROOT}/${values_file}"
+    values_args+=(--values "${values_file}")
+  done
+
+  echo "Installing Helm chart (release=${CENSUS_RELEASE}, namespace=${CENSUS_NAMESPACE}, registry=${registry}, tag=${tag})..."
+  helm --kube-context "${context}" upgrade --install "${CENSUS_RELEASE}" \
+    "${ROOT}/deploy/helm/openshell" \
+    --namespace "${CENSUS_NAMESPACE}" --create-namespace \
+    "${values_args[@]}" \
+    --set fullnameOverride=openshell \
+    --set-string "global.image.registry=${registry}" \
+    --set-string "global.image.tag=${tag}" \
+    --set-string "gateway.image.repository=gateway" \
+    --set-string "supervisor.image.repository=supervisor" \
+    --set-string "sandboxRuntime.image.repository=sandbox" \
+    --set "server.telemetryEnabled=${OPENSHELL_TELEMETRY_ENABLED:-false}" \
+    --set "supervisor.sandboxRuntime.networkPolicyEnforced=true" \
+    --wait --timeout 5m
+  HELM_INSTALLED=1
+}
+
+# Start `kubectl port-forward svc/openshell` and wait until it accepts TCP.
+# The overlay keeps gateway TLS on, so a plaintext HTTP probe would be reset
+# by the TLS listener; only the TCP accept is checkable without the client
+# certificate.
+census_start_portforward() {
+  local context="$1" port="$2"
+  local elapsed=0 timeout=30
+  local log="${CENSUS_WORKDIR}/portforward.log"
+
+  echo "Starting kubectl port-forward svc/${CENSUS_RELEASE} ${port}:8080..."
+  kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" port-forward \
+    "svc/${CENSUS_RELEASE}" "${port}:8080" >"${log}" 2>&1 &
+  PORTFORWARD_PID=$!
+
+  while (( elapsed < timeout )); do
+    if ! kill -0 "${PORTFORWARD_PID}" 2>/dev/null; then
+      echo "ERROR: kubectl port-forward exited before becoming reachable" >&2
+      cat "${log}" >&2 || true
+      return 1
+    fi
+    if (exec 3<>"/dev/tcp/127.0.0.1/${port}") 2>/dev/null; then
+      return 0
+    fi
+    sleep 1
+    elapsed=$((elapsed + 1))
+  done
+  echo "ERROR: port-forward did not accept TCP within ${timeout}s" >&2
+  cat "${log}" >&2 || true
+  return 1
+}
+
+# Register an mTLS CLI gateway under an isolated XDG_CONFIG_HOME using the
+# chart-generated client certificate from the openshell-client-tls secret, in
+# the metadata.json format the CLI reads.
+census_register_mtls_gateway() {
+  local config_home="$1" name="$2" port="$3" context="$4"
+  local gateway_dir="${config_home}/openshell/gateways/${name}"
+
+  mkdir -p "${gateway_dir}/mtls"
+  kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" get secret openshell-client-tls \
+    -o jsonpath='{.data.ca\.crt}' | base64 -d >"${gateway_dir}/mtls/ca.crt"
+  kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" get secret openshell-client-tls \
+    -o jsonpath='{.data.tls\.crt}' | base64 -d >"${gateway_dir}/mtls/tls.crt"
+  kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" get secret openshell-client-tls \
+    -o jsonpath='{.data.tls\.key}' | base64 -d >"${gateway_dir}/mtls/tls.key"
+  cat >"${gateway_dir}/metadata.json" <<EOF
+{
+  "name": "${name}",
+  "gateway_endpoint": "https://127.0.0.1:${port}",
+  "is_remote": false,
+  "gateway_port": ${port}
+}
+EOF
+  printf '%s' "${name}" >"${config_home}/openshell/active_gateway"
+}
+
+# Shared supervisor pool members are TCP-ready before they attach to the
+# gateway, and the gateway refuses sandbox creates until a member attaches,
+# so wait for the attach log line before handing control to the census.
+census_wait_for_supervisors() {
+  local context="$1"
+  local selector="app.kubernetes.io/instance=${CENSUS_RELEASE},app.kubernetes.io/component=supervisor"
+  local elapsed=0 timeout=180
+  local pods pod attached
+  local -a pod_list
+
+  pods="$(kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" get pods -l "${selector}" \
+    -o name 2>/dev/null || true)"
+  [[ -n "${pods}" ]] || return 0
+
+  echo "Waiting for shared supervisor pool members to attach to the gateway..."
+  while (( elapsed < timeout )); do
+    pods="$(kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" get pods -l "${selector}" \
+      -o name 2>/dev/null || true)"
+    mapfile -t pod_list <<<"${pods}"
+    attached=1
+    for pod in "${pod_list[@]}"; do
+      [[ -n "${pod}" ]] || continue
+      if ! kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" logs "${pod}" -c supervisor \
+        2>/dev/null | grep -q "gateway accepted the supervisor host"; then
+        attached=0
+        break
+      fi
+    done
+    if [[ -n "${pods}" && "${attached}" == "1" ]]; then
+      # Placement reads the membership record the gateway writes after attach.
+      sleep 2
+      return 0
+    fi
+    sleep 2
+    elapsed=$((elapsed + 2))
+  done
+
+  echo "ERROR: shared supervisor pool members did not attach within ${timeout}s" >&2
+  kubectl --context "${context}" -n "${CENSUS_NAMESPACE}" get pods -l "${selector}" -o wide >&2 || true
+  return 1
 }
 
 # Emit the census from inside a container that shares the supervisor's process
@@ -182,9 +386,9 @@ run_census() {
   local debug_image="${OPENSHELL_CENSUS_DEBUG_IMAGE:-busybox@sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662}"
   local sandbox_image="${OPENSHELL_CENSUS_SANDBOX_IMAGE:-}"
   local results_dir="${OPENSHELL_CENSUS_RESULTS_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/openshell/census}"
-  local context="${OPENSHELL_E2E_KUBE_CONTEXT:?the e2e wrapper must export OPENSHELL_E2E_KUBE_CONTEXT}"
-  local namespace="${OPENSHELL_E2E_KUBE_NAMESPACE:?the e2e wrapper must export OPENSHELL_E2E_KUBE_NAMESPACE}"
-  local release="${OPENSHELL_E2E_KUBE_RELEASE:?the e2e wrapper must export OPENSHELL_E2E_KUBE_RELEASE}"
+  local context="${OPENSHELL_E2E_KUBE_CONTEXT:?the outer census invocation must export OPENSHELL_E2E_KUBE_CONTEXT}"
+  local namespace="${OPENSHELL_E2E_KUBE_NAMESPACE:?the outer census invocation must export OPENSHELL_E2E_KUBE_NAMESPACE}"
+  local release="${OPENSHELL_E2E_KUBE_RELEASE:?the outer census invocation must export OPENSHELL_E2E_KUBE_RELEASE}"
   local cli="${OPENSHELL_BIN:-${ROOT}/target/debug/openshell}"
   local overlay run_id name pod node node_cpu raw sample_json samples
   local previous_threads threads settled attempt created result_file
@@ -351,6 +555,7 @@ run_outer() {
   require_cmd jq
   require_cmd helm
   require_cmd kubectl
+  require_cmd python3
   if [[ -z "${OPENSHELL_BIN:-}" ]]; then
     require_cmd cargo
     echo "Building openshell CLI..."
@@ -414,9 +619,9 @@ KIND
     export OPENSHELL_E2E_KUBE_CONTEXT="kind-${CLUSTER_NAME}"
   fi
 
-  # The overlay keeps gateway TLS on, so the wrapper must register an mTLS
-  # gateway and use its TCP-only port-forward health check instead of
-  # plaintext curls against the TLS listener.
+  # The overlay keeps gateway TLS on, so the gateway is registered with the
+  # chart's client certificate and the port-forward health check is TCP-only
+  # instead of plaintext curls against the TLS listener.
   export OPENSHELL_E2E_KUBE_TLS=1
   # run_census creates this too, but it runs only in the --inner invocation,
   # after the image archives below have already been written here.
@@ -424,12 +629,11 @@ KIND
   local build_images="${OPENSHELL_E2E_KUBE_BUILD_IMAGES:-1}"
   if [[ "${build_images}" == "1" && -n "${CLUSTER_NAME:-}" \
         && "${KIND_EXPERIMENTAL_PROVIDER:-podman}" == "podman" ]]; then
-    # The e2e wrapper's image building requires a Docker CLI and hardcodes
-    # CONTAINER_ENGINE=docker, which a Podman-only host cannot satisfy. With
-    # the Podman provider, build and load the images here, then let the
-    # wrapper deploy the already-loaded set. The images the census measures
-    # are the ones built from this checkout, so the wrapper's image override
-    # variables must not be set to something the script never loaded.
+    # Building through a Docker CLI (which a Podman-only host cannot satisfy)
+    # is avoidable with the Podman provider: build and load the images here,
+    # then deploy the already-loaded set below. The images the census measures
+    # are the ones built from this checkout, so the image override variables
+    # must not be set to something the script never loaded.
     if [[ -n "${GATEWAY_IMAGE:-}" || -n "${SUPERVISOR_IMAGE:-}" || -n "${SANDBOX_IMAGE:-}" ]]; then
       echo "ERROR: GATEWAY_IMAGE, SUPERVISOR_IMAGE, and SANDBOX_IMAGE must be unset when the script builds its own images; unset them, or set OPENSHELL_E2E_KUBE_BUILD_IMAGES=0 and load the images yourself" >&2
       exit 1
@@ -449,7 +653,30 @@ KIND
     export IMAGE_TAG="${tag}"
     build_images=0
   fi
-  export OPENSHELL_E2E_KUBE_BUILD_IMAGES="${build_images}"
+
+  # Registry and tag of the images the chart deploys. Both build paths export
+  # OPENSHELL_REGISTRY/IMAGE_TAG for the set they built and loaded; without a
+  # build the chart pulls the published images unless told otherwise.
+  local registry tag
+  if [[ "${build_images}" == "1" ]]; then
+    local engine="${CONTAINER_ENGINE:-docker}"
+    case "${engine}" in
+      docker|podman) ;;
+      *)
+        echo "ERROR: CONTAINER_ENGINE must be docker or podman, got: ${engine}" >&2
+        exit 1
+        ;;
+    esac
+    registry="${OPENSHELL_REGISTRY:-localhost/openshell}"
+    tag="${IMAGE_TAG:-census-$(git -C "${ROOT}" rev-parse --short HEAD)}"
+    census_build_images "${engine}" "${registry}" "${tag}" "${results_dir}" \
+      "${OPENSHELL_E2E_KUBE_CONTEXT}"
+    export OPENSHELL_REGISTRY="${registry}"
+    export IMAGE_TAG="${tag}"
+  else
+    registry="${OPENSHELL_REGISTRY:-ghcr.io/ai-openshell/openshell}"
+    tag="${IMAGE_TAG:-latest}"
+  fi
   export OPENSHELL_E2E_KUBE_EXTRA_VALUES
   OPENSHELL_E2E_KUBE_EXTRA_VALUES="$(census_overlay)${existing_values:+:${existing_values}}"
 
@@ -460,22 +687,47 @@ KIND
   echo "Deploying the chart with overlay:"
   echo "  ${OPENSHELL_E2E_KUBE_EXTRA_VALUES}"
 
-  # The e2e wrapper finds `kind` with `command -v kind` and honors no env
-  # override for it, so a KIND_BIN whose basename is not `kind` (for example a
-  # downloaded kind-linux-amd64) must appear on PATH under that name or the
-  # wrapper silently skips loading locally built images. A relative KIND_BIN
-  # would dangle once the cwd changes, so resolve it first.
-  local kind_bin_abs
-  kind_bin_abs="$(command -v "${KIND_BIN}" 2>/dev/null || echo "${KIND_BIN}")"
-  case "${kind_bin_abs}" in
-    /*) ;;
-    *) kind_bin_abs="$(cd "$(dirname "${kind_bin_abs}")" && pwd)/$(basename "${kind_bin_abs}")" ;;
-  esac
-  KIND_ON_PATH_DIR="$(mktemp -d "${TMPDIR:-/tmp}/openshell-census-kind-bin.XXXXXX")"
-  ln -s "${kind_bin_abs}" "${KIND_ON_PATH_DIR}/kind"
-  export PATH="${KIND_ON_PATH_DIR}:${PATH}"
+  # The Kubernetes compute driver needs the upstream agent-sandbox CRDs and
+  # controller; without them every gateway create 404s and no sandbox Pod
+  # appears.
+  bash "${ROOT}/tasks/scripts/install-agent-sandbox.sh" \
+    --context "${OPENSHELL_E2E_KUBE_CONTEXT}"
 
-  "${ROOT}/e2e/with-kube-gateway.sh" bash "${SCRIPT_PATH}" --inner
+  # Isolate the run from any existing deployment on the context. The release
+  # name stays the chart's conventional one, but it lives in a namespace this
+  # run creates and removes.
+  CENSUS_NAMESPACE="$(printf 'openshell-census-%x-%x' "$$" "$(date +%s)")"
+  if kubectl --context "${OPENSHELL_E2E_KUBE_CONTEXT}" get namespace \
+    "${CENSUS_NAMESPACE}" >/dev/null 2>&1; then
+    echo "ERROR: namespace ${CENSUS_NAMESPACE} already exists; refusing to reuse it" >&2
+    exit 1
+  fi
+  CENSUS_NAMESPACE_CREATED=1
+
+  census_deploy_chart "${OPENSHELL_E2E_KUBE_CONTEXT}" "${registry}" "${tag}"
+
+  # Isolate the CLI's gateway registration from the developer's real config.
+  CENSUS_WORKDIR="$(mktemp -d "${TMPDIR:-/tmp}/openshell-census-kube.XXXXXX")"
+  export XDG_CONFIG_HOME="${CENSUS_WORKDIR}/config"
+  export XDG_DATA_HOME="${CENSUS_WORKDIR}/data"
+
+  local gateway_port gateway_name
+  gateway_port="$(census_pick_port)"
+  census_start_portforward "${OPENSHELL_E2E_KUBE_CONTEXT}" "${gateway_port}"
+  gateway_name="openshell-census-${gateway_port}"
+  census_register_mtls_gateway "${XDG_CONFIG_HOME}" "${gateway_name}" \
+    "${gateway_port}" "${OPENSHELL_E2E_KUBE_CONTEXT}"
+  export OPENSHELL_GATEWAY="${gateway_name}"
+
+  census_wait_for_supervisors "${OPENSHELL_E2E_KUBE_CONTEXT}"
+
+  echo "Importing example provider profiles from ${ROOT}/providers..."
+  "${OPENSHELL_BIN}" provider profile import --from "${ROOT}/providers" --global
+
+  export OPENSHELL_E2E_KUBE_NAMESPACE="${CENSUS_NAMESPACE}"
+  export OPENSHELL_E2E_KUBE_RELEASE="${CENSUS_RELEASE}"
+
+  bash "${SCRIPT_PATH}" --inner
 }
 
 main() {
@@ -532,7 +784,7 @@ main() {
     return
   fi
 
-  trap cleanup_cluster EXIT
+  trap 'cleanup_deploy; cleanup_cluster' EXIT
   run_outer "${count}" "${keep_cluster}"
 }
 

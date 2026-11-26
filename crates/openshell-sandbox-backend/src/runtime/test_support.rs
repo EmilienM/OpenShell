@@ -784,6 +784,20 @@ pub fn process(process: Arc<dyn BoundaryProcess>) -> Arc<crate::BoundaryProcess>
         adopted: false,
     })
 }
+/// A `ProcessEventSource` served by `handler`, for tests of process-event
+/// readers.
+///
+/// Waiting and non-waiting reads reach `handler` like any other request.
+/// Returning `BackendError::Terminated` ends a reader's loop, as a runtime
+/// that stopped serving events does.
+pub fn process_events(handler: Handler) -> crate::ProcessEventSource {
+    crate::ProcessEventSource {
+        client: client(Peer {
+            handler: Mutex::new(Some(handler)),
+            ..Peer::default()
+        }),
+    }
+}
 pub fn terminal(terminal: Arc<dyn BoundaryTerminal>) -> Arc<crate::BoundaryTerminal> {
     Arc::new(crate::BoundaryTerminal {
         client: client(Peer {

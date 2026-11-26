@@ -20,6 +20,7 @@ use crate::main_session::{MainOutput, MainSession};
 use libc;
 use miette::{IntoDiagnostic, Result};
 use openshell_core::VERSION;
+use openshell_core::instance_tasks;
 use openshell_ocsf::{
     ActionId, ActivityId, DispositionId, SeverityId, SshActivityBuilder, StatusId, ocsf_emit,
 };
@@ -28,6 +29,7 @@ use russh::server::{Auth, ChannelOpenHandle, Handle, Session};
 use russh::{ChannelId, ChannelOpenFailure, Sig};
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -205,7 +207,9 @@ pub async fn run_ssh_server(
                 let main_session = main_session.clone();
                 let server_endpoint = server_endpoint.clone();
 
-                tokio::spawn(async move {
+                // This task owns its cancellation so it can close the session
+                // before the instance's tree is reaped; see `handle_connection`.
+                instance_tasks::spawn_owning_cancellation(async move {
                     if let Err(err) = handle_connection(
                         stream,
                         config,
@@ -374,13 +378,37 @@ async fn handle_connection(
             .build()
     );
 
-    let handler = SshHandler::new(port_forward, boundary_exec, main_session, server_endpoint);
+    let handler = ScopedSshHandler::new(port_forward, boundary_exec, main_session, server_endpoint);
     let stream = peer_stream::PeerStream::new(stream, peer_timeout);
-    russh::server::run_stream(config, stream, handler)
+    let mut session = russh::server::run_stream(config, stream, handler)
         .await
-        .map_err(|err| miette::miette!("ssh stream error: {err}"))?
-        .await
-        .map_err(|err| miette::miette!("ssh session error: {err}"))?;
+        .map_err(|err| miette::miette!("ssh stream error: {err}"))?;
+    // russh drives the session loop in its own task, and dropping the join
+    // handle does not stop it. When the sandbox instance ends, ask the session
+    // to disconnect and wait for its loop to finish, so no handler code runs
+    // after teardown and the state it holds, including the instance's route
+    // registration, is released within the removal bound.
+    let disconnect = session.handle();
+    let cancelled = async {
+        match instance_tasks::InstanceTasks::current() {
+            Some(instance) => instance.cancelled().await,
+            None => std::future::pending().await,
+        }
+    };
+    let result = tokio::select! {
+        result = &mut session => result,
+        () = cancelled => {
+            let _ = disconnect
+                .disconnect(
+                    russh::Disconnect::ByApplication,
+                    "sandbox instance ended".to_string(),
+                    "en".to_string(),
+                )
+                .await;
+            session.await
+        }
+    };
+    result.map_err(|err| miette::miette!("ssh session error: {err}"))?;
     Ok(())
 }
 
@@ -479,6 +507,297 @@ impl SshHandler {
             server_endpoint,
             channels: HashMap::new(),
         }
+    }
+}
+
+/// Identity scopes of the sandbox instance whose supervisor runs this SSH
+/// server, captured while the connection task still holds them.
+///
+/// russh drives `Handler` callbacks on a task it spawns itself, so the task
+/// scopes the instance's spawner enters do not reach them: without this
+/// capture every callback would emit unattributed events and spawn untracked
+/// children. Dedicated mode captures nothing, so its process-wide behavior is
+/// unchanged.
+#[derive(Clone, Default)]
+struct InstanceScope {
+    instance: Option<instance_tasks::InstanceTasks>,
+    event_context: Option<Arc<openshell_ocsf::EventContext>>,
+    json_settings: Option<openshell_ocsf::OcsfJsonSettings>,
+    log_sink: Option<crate::log_push::LogSink>,
+}
+
+impl InstanceScope {
+    /// Capture the calling task's instance scopes.
+    fn capture() -> Self {
+        Self {
+            instance: instance_tasks::InstanceTasks::current(),
+            event_context: openshell_ocsf::ctx::current_event_context(),
+            json_settings: openshell_ocsf::current_json_settings(),
+            log_sink: crate::log_push::current_sink(),
+        }
+    }
+
+    /// Run `future` inside every captured scope, so the events it emits and
+    /// the tasks it spawns belong to the instance.
+    ///
+    /// The callback's future is boxed first: a debug-build poll chain stacks
+    /// one frame per scope level, and russh's session loop already polls
+    /// callbacks deep enough that carrying the callback's whole state machine
+    /// through those frames overflows a test thread's stack.
+    async fn wrap<F: Future + Send>(&self, future: F) -> F::Output {
+        let future = Box::pin(future);
+        let future = async move {
+            match self.log_sink.clone() {
+                Some(sink) => crate::log_push::scope_sink(sink, future).await,
+                None => future.await,
+            }
+        };
+        let future = async move {
+            match self.json_settings.clone() {
+                Some(settings) => openshell_ocsf::scope_json_settings(settings, future).await,
+                None => future.await,
+            }
+        };
+        let future = async move {
+            match self.event_context.clone() {
+                Some(context) => openshell_ocsf::ctx::scope_ctx(context, future).await,
+                None => future.await,
+            }
+        };
+        match self.instance.clone() {
+            Some(instance) => instance.scope(future).await,
+            None => future.await,
+        }
+    }
+}
+
+/// An [`SshHandler`] whose callbacks re-enter their instance's scopes.
+///
+/// The scopes are captured where the connection task builds the handler, and
+/// re-entered around every callback, because russh drives `Handler` methods on
+/// a task it spawns itself.
+struct ScopedSshHandler {
+    handler: SshHandler,
+    scope: InstanceScope,
+}
+
+impl ScopedSshHandler {
+    fn new(
+        port_forward: Arc<openshell_sandbox_backend::BoundaryLoopbackConnector>,
+        boundary_exec: Arc<openshell_sandbox_backend::BoundaryExec>,
+        main_session: Option<Arc<MainSession>>,
+        server_endpoint: Arc<openshell_ocsf::Endpoint>,
+    ) -> Self {
+        Self {
+            handler: SshHandler::new(port_forward, boundary_exec, main_session, server_endpoint),
+            scope: InstanceScope::capture(),
+        }
+    }
+}
+
+impl russh::server::Handler for ScopedSshHandler {
+    type Error = anyhow::Error;
+
+    async fn auth_none(&mut self, user: &str) -> Result<Auth, Self::Error> {
+        let scope = self.scope.clone();
+        scope.wrap(self.handler.auth_none(user)).await
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        public_key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.auth_publickey(user, public_key))
+            .await
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.channel_open_session(channel, reply, session))
+            .await
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.channel_close(channel, session))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn channel_open_direct_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::server::Msg>,
+        host_to_connect: &str,
+        port_to_connect: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: ChannelOpenHandle,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.channel_open_direct_tcpip(
+                channel,
+                host_to_connect,
+                port_to_connect,
+                originator_address,
+                originator_port,
+                reply,
+                session,
+            ))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        term: &str,
+        col_width: u32,
+        row_height: u32,
+        pix_width: u32,
+        pix_height: u32,
+        modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.pty_request(
+                channel, term, col_width, row_height, pix_width, pix_height, modes, session,
+            ))
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn window_change_request(
+        &mut self,
+        channel: ChannelId,
+        col_width: u32,
+        row_height: u32,
+        pixel_width: u32,
+        pixel_height: u32,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.window_change_request(
+                channel,
+                col_width,
+                row_height,
+                pixel_width,
+                pixel_height,
+                session,
+            ))
+            .await
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.shell_request(channel, session))
+            .await
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.exec_request(channel, data, session))
+            .await
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.subsystem_request(channel, name, session))
+            .await
+    }
+
+    async fn env_request(
+        &mut self,
+        channel: ChannelId,
+        variable_name: &str,
+        variable_value: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(
+                self.handler
+                    .env_request(channel, variable_name, variable_value, session),
+            )
+            .await
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope.wrap(self.handler.data(channel, data, session)).await
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope.wrap(self.handler.channel_eof(channel, session)).await
+    }
+
+    async fn extended_data(
+        &mut self,
+        channel: ChannelId,
+        code: u32,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.extended_data(channel, code, data, session))
+            .await
+    }
+
+    async fn signal(
+        &mut self,
+        channel: ChannelId,
+        signal: Sig,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let scope = self.scope.clone();
+        scope
+            .wrap(self.handler.signal(channel, signal, session))
+            .await
     }
 }
 
@@ -605,7 +924,7 @@ impl russh::server::Handler for SshHandler {
         let server_endpoint = self.server_endpoint.clone();
         reply.accept().await;
 
-        tokio::spawn(async move {
+        instance_tasks::spawn(async move {
             let mut tcp_stream = match port_forward.connect(target).await {
                 Ok(stream) => stream,
                 Err(err) => {
@@ -863,7 +1182,7 @@ impl russh::server::Handler for SshHandler {
                     )
                     .await;
             }
-            let output_task = tokio::spawn(async move {
+            let output_task = instance_tasks::spawn(async move {
                 loop {
                     match output.recv().await {
                         Ok(MainOutput::Exit(code)) => {
@@ -1234,7 +1553,7 @@ impl SshHandler {
             // input here and keep backend termination off the session loop.
             state.input_task.take();
             if let Some(process) = state.process.take() {
-                tokio::spawn(async move {
+                instance_tasks::spawn(async move {
                     if let Err(error) = process.terminate().await {
                         warn!(%error, "failed to terminate rejected exec");
                     }
@@ -1266,7 +1585,7 @@ impl SshHandler {
             state.input_task.take();
             // A PTY resize can fail after spawning. Release that process too.
             if let Some(process) = state.process.take() {
-                tokio::spawn(async move {
+                instance_tasks::spawn(async move {
                     if let Err(error) = process.terminate().await {
                         warn!(%error, "failed to terminate exec after startup failure");
                     }
@@ -1278,7 +1597,7 @@ impl SshHandler {
         if let Some(output) = output {
             let diagnostic =
                 format!("openshell: cannot start command: {error}{line_ending}").into_bytes();
-            tokio::spawn(async move {
+            instance_tasks::spawn(async move {
                 // Reserve client credit before queueing bytes. Session output
                 // would buffer stderr without credit and block closure and
                 // Handle messages for every channel on this connection.
@@ -1368,7 +1687,7 @@ impl SshHandler {
             .ok_or_else(|| anyhow::anyhow!("exec on unknown channel {channel:?}"))?;
         if state.upload.is_some() && exec.stdin.is_none() {
             let process = exec.process.clone();
-            tokio::spawn(async move {
+            instance_tasks::spawn(async move {
                 let _ = process.terminate().await;
             });
             anyhow::bail!("extraction process has no stdin");
@@ -1400,7 +1719,7 @@ impl SshHandler {
         let stdout_extended = finisher.is_some();
         let mut stdout = exec.stdout;
         let stdout_handle = handle.clone();
-        let stdout_task = tokio::spawn(async move {
+        let stdout_task = instance_tasks::spawn(async move {
             let mut buffer = [0_u8; 4096];
             loop {
                 match stdout.read(&mut buffer).await {
@@ -1418,7 +1737,7 @@ impl SshHandler {
         });
         let stderr_task = exec.stderr.map(|mut stderr| {
             let stderr_handle = handle.clone();
-            tokio::spawn(async move {
+            instance_tasks::spawn(async move {
                 let mut buffer = [0_u8; 4096];
                 loop {
                     match stderr.read(&mut buffer).await {
@@ -1432,7 +1751,7 @@ impl SshHandler {
                 }
             })
         });
-        tokio::spawn(async move {
+        instance_tasks::spawn(async move {
             let status = if let Some(output_status) = output_status {
                 // The boundary stream's final status includes output delivery
                 // failure. Process wait alone reports only the child's exit.
@@ -1627,6 +1946,7 @@ fn direct_tcpip_target(
 )]
 mod tests {
     use super::*;
+    use std::pin::Pin;
 
     #[test]
     fn ssh_events_name_their_own_server_socket_and_conform_to_ocsf() {
@@ -1766,6 +2086,303 @@ mod tests {
         ) -> Result<bool, Self::Error> {
             Ok(true)
         }
+    }
+
+    /// Ambient backend that ends its tracked tasks when cancelled, like the
+    /// instance host does, so a test can end an instance the way production
+    /// does while a connection is live.
+    struct TestInstanceBackend {
+        cancelled: tokio::sync::watch::Sender<bool>,
+    }
+
+    impl TestInstanceBackend {
+        fn new() -> (Arc<Self>, tokio::sync::watch::Sender<bool>) {
+            let (cancelled, _) = tokio::sync::watch::channel(false);
+            let backend = Arc::new(Self {
+                cancelled: cancelled.clone(),
+            });
+            (backend, cancelled)
+        }
+    }
+
+    impl instance_tasks::InstanceTaskBackend for TestInstanceBackend {
+        fn spawn_scoped(&self, task: instance_tasks::ScopedTask) -> tokio::task::JoinHandle<()> {
+            let mut cancelled = self.cancelled.subscribe();
+            tokio::spawn(async move {
+                tokio::select! {
+                    biased;
+                    () = task => {}
+                    _ = cancelled.wait_for(|value| *value) => {}
+                }
+            })
+        }
+
+        fn spawn_scoped_blocking(
+            &self,
+            task: instance_tasks::ScopedBlockingTask,
+        ) -> tokio::task::JoinHandle<Option<instance_tasks::ScopedBlockingOutput>> {
+            tokio::task::spawn_blocking(move || Some(task()))
+        }
+
+        fn spawn_owning_cancellation(
+            &self,
+            task: instance_tasks::ScopedTask,
+        ) -> tokio::task::JoinHandle<()> {
+            tokio::spawn(task)
+        }
+
+        fn cancelled(&self) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+            let mut cancelled = self.cancelled.subscribe();
+            Box::pin(async move {
+                let _ = cancelled.wait_for(|value| *value).await;
+            })
+        }
+    }
+
+    /// Cancelling a sandbox instance ends an active SSH session, so the
+    /// session's handler, which holds the instance's state, stops instead of
+    /// running after teardown.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancelling_the_instance_ends_an_active_ssh_session() {
+        let (backend, cancel) = TestInstanceBackend::new();
+        let instance = instance_tasks::InstanceTasks::new(backend);
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("ssh.sock");
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let server_socket = socket.clone();
+        // Spawn the server through the instance's own spawner, as the
+        // delegated access plane does.
+        instance
+            .scope(async move {
+                instance_tasks::spawn(async move {
+                    let _ = run_ssh_server(
+                        server_socket,
+                        ready_tx,
+                        None,
+                        false,
+                        rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+                        rpc_test::exec(Arc::new(RejectingExec)),
+                        None,
+                        host_key,
+                    )
+                    .await;
+                });
+            })
+            .await;
+        ready_rx
+            .await
+            .expect("the SSH server reports readiness")
+            .expect("the SSH socket binds");
+
+        let stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+        let mut client = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            stream,
+            AcceptAnyServerKey,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            client.authenticate_none("sandbox").await.unwrap(),
+            russh::client::AuthResult::Success
+        ));
+        // An open channel keeps a live session with handler state on the
+        // server, which is what teardown must end.
+        let _channel = client.channel_open_session().await.unwrap();
+        assert!(
+            !client.is_closed(),
+            "the session must stay open while the instance runs"
+        );
+
+        cancel.send_replace(true);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !client.is_closed() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cancelling the instance must disconnect its SSH session");
+    }
+
+    /// An event context naming one sandbox, as a hosted instance's bindings
+    /// carry.
+    fn test_event_context(sandbox_id: &str) -> Arc<openshell_ocsf::EventContext> {
+        Arc::new(openshell_ocsf::EventContext {
+            sandbox_id: sandbox_id.to_string(),
+            sandbox_name: sandbox_id.to_string(),
+            container_image: String::new(),
+            container_image_uid: None,
+            hostname: "test-host".to_string(),
+            product_version: "0.0.0".to_string(),
+            proxy_ip: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            proxy_port: 3128,
+            origin: openshell_ocsf::EventOrigin::Supervisor,
+            workload_user: Arc::default(),
+            container_tags: openshell_ocsf::SandboxTags::default(),
+        })
+    }
+
+    /// A client whose server handler was built inside `instance`'s scopes, as
+    /// a hosted sandbox's connection task builds it.
+    async fn scoped_test_client(
+        instance: instance_tasks::InstanceTasks,
+        event_context: Arc<openshell_ocsf::EventContext>,
+        log_sink: crate::log_push::LogSink,
+    ) -> russh::client::Handle<AcceptAnyServerKey> {
+        let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).unwrap();
+        let mut server_config = russh::server::Config {
+            auth_rejection_time: Duration::from_millis(1),
+            ..Default::default()
+        };
+        server_config.keys.push(host_key);
+
+        let handler = crate::log_push::scope_sink(log_sink, async {
+            openshell_ocsf::ctx::scope_ctx(event_context, async {
+                openshell_ocsf::scope_json_settings(
+                    openshell_ocsf::OcsfJsonSettings::default(),
+                    instance.scope(async {
+                        ScopedSshHandler::new(
+                            rpc_test::loopback(Arc::new(TestLoopbackConnector)),
+                            rpc_test::exec(Arc::new(RejectingExec)),
+                            None,
+                            Arc::new(ssh_server_endpoint(Path::new(
+                                "/run/openshell/test/ssh.sock",
+                            ))),
+                        )
+                    }),
+                )
+                .await
+            })
+            .await
+        })
+        .await;
+
+        let (server_stream, client_stream) = tokio::io::duplex(64 * 1024);
+        tokio::spawn(async move {
+            if let Ok(session) =
+                russh::server::run_stream(Arc::new(server_config), server_stream, handler).await
+            {
+                let _ = session.await;
+            }
+        });
+
+        let mut client = russh::client::connect_stream(
+            Arc::new(russh::client::Config::default()),
+            client_stream,
+            AcceptAnyServerKey,
+        )
+        .await
+        .expect("SSH handshake should complete over the duplex");
+        let auth = client
+            .authenticate_none("sandbox")
+            .await
+            .expect("auth_none should not error");
+        assert!(matches!(auth, russh::client::AuthResult::Success));
+        client
+    }
+
+    /// A direct-tcpip denial emitted from a russh callback must carry its
+    /// instance's identity: russh drives callbacks on its own task, so the
+    /// handler re-enters the scopes its connection task held.
+    #[tokio::test]
+    async fn direct_tcpip_denials_keep_their_instance_identity() {
+        use std::sync::Once;
+        use tracing_subscriber::layer::SubscriberExt as _;
+
+        // russh drives callbacks on its own task, which may run on another
+        // thread, so a thread-local subscriber cannot see them.
+        static GLOBAL_TRACING: Once = Once::new();
+        GLOBAL_TRACING.call_once(|| {
+            let _ = tracing::subscriber::set_global_default(
+                tracing_subscriber::registry().with(crate::log_push::LogPushLayer::thread_bound()),
+            );
+        });
+
+        let (backend, _cancel) = TestInstanceBackend::new();
+        let instance = instance_tasks::InstanceTasks::new(backend);
+        let (log_tx, mut logs) = tokio::sync::mpsc::channel(16);
+        let client = scoped_test_client(
+            instance,
+            test_event_context("sandbox-ssh-callbacks"),
+            crate::log_push::LogSink::new("sandbox-ssh-callbacks", log_tx),
+        )
+        .await;
+
+        let error = client
+            .channel_open_direct_tcpip("127.0.0.1", 65_537, "127.0.0.1", 0)
+            .await
+            .expect_err("invalid forwarding destination must be refused");
+        assert!(matches!(
+            error,
+            russh::Error::ChannelOpenFailure(ChannelOpenFailure::AdministrativelyProhibited)
+        ));
+
+        let line = tokio::time::timeout(Duration::from_secs(5), logs.recv())
+            .await
+            .expect("the denial must reach the instance's log stream")
+            .expect("the log stream stays open");
+        assert_eq!(line.sandbox_id, "sandbox-ssh-callbacks");
+        assert_eq!(line.level, "OCSF");
+        assert!(line.message.contains("SSH:REFUSE"), "{line:?}");
+    }
+
+    /// Cancelling the instance ends the direct-tcpip relay a callback
+    /// spawned, so no forwarding task outlives its sandbox.
+    #[tokio::test]
+    async fn cancelling_the_instance_ends_a_direct_tcpip_relay_spawned_from_a_callback() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (backend, cancel) = TestInstanceBackend::new();
+        let instance = instance_tasks::InstanceTasks::new(backend);
+        let (log_tx, _logs) = tokio::sync::mpsc::channel(16);
+        let client = scoped_test_client(
+            instance,
+            test_event_context("sandbox-ssh-callbacks"),
+            crate::log_push::LogSink::new("sandbox-ssh-callbacks", log_tx),
+        )
+        .await;
+
+        // Accept the forwarded stream, prove the relay is live by reading one
+        // payload, then wait for the instance to close its end.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let port = listener.local_addr().expect("listener address").port();
+        let (live_tx, live) = tokio::sync::oneshot::channel();
+        let relay_ended = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.expect("accept forwarded stream");
+            let mut payload = [0_u8; 4];
+            socket.read_exact(&mut payload).await.expect("read payload");
+            assert_eq!(&payload, b"ping");
+            let _ = live_tx.send(());
+            let end = async {
+                match socket.read(&mut payload).await {
+                    Ok(0) | Err(_) => (),
+                    Ok(size) => panic!(
+                        "unexpected relay data: {}",
+                        String::from_utf8_lossy(&payload[..size])
+                    ),
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), end)
+                .await
+                .expect("cancelling the instance must end the direct-tcpip relay");
+        });
+
+        let channel = client
+            .channel_open_direct_tcpip("127.0.0.1", u32::from(port), "127.0.0.1", 0)
+            .await
+            .expect("loopback forwarding must be allowed");
+        channel.data(&b"ping"[..]).await.unwrap();
+        // Only cancel once the relay has connected and forwarded: cancelling
+        // before its first poll would drop it before the connection exists.
+        live.await.expect("the relay is live");
+
+        cancel.send_replace(true);
+        relay_ended.await.unwrap();
     }
 
     pub(super) struct TestLoopbackConnector;
