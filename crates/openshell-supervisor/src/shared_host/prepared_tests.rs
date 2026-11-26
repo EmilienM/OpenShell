@@ -53,6 +53,7 @@ fn host(root: &Path) -> Arc<SharedHost> {
         limits: PoolLimits::default(),
         gateway_endpoint: "https://gateway.invalid".into(),
         instance_root: root.join("instances"),
+        instance_runtime: tokio::runtime::Handle::current(),
         runtime_listen: "127.0.0.1:0".parse().unwrap(),
         removal_grace: Duration::from_secs(1),
         attach_request_timeout: Duration::from_mins(5),
