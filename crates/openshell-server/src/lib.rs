@@ -1370,6 +1370,13 @@ pub(crate) async fn run_server(
         warn!(error = %err, "Failed to start persisted sandboxes during startup");
     }
 
+    // Reclaim resources a previous instance of this deployment left behind
+    // after losing its database. Warn-not-abort: a sweep failure must not
+    // stop the gateway from serving.
+    if let Err(err) = state.compute.reclaim_orphaned_driver_resources().await {
+        warn!(error = %err, "Failed to reclaim orphaned sandbox resources during startup");
+    }
+
     startup_tx.send_replace(true);
     // The poller and sweeper exist to observe writes made by other replicas.
     // Single-replica backends have none, so they would only add load.
@@ -2770,6 +2777,7 @@ async fn build_compute_runtime(
     };
 
     let runtime = runtime
+        .with_gateway_instance_id(gateway_instance_id)
         .with_isolation_backend(isolation_backend)
         .and_then(|runtime| runtime.with_admission_policy(admission))
         .and_then(|runtime| {

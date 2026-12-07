@@ -81,6 +81,11 @@ path = "tests/gateway_start.rs"
 required-features = ["e2e-docker"]
 
 [[test]]
+name = "orphaned_sandbox_cleanup"
+path = "tests/orphaned_sandbox_cleanup.rs"
+required-features = ["e2e-local-container-driver"]
+
+[[test]]
 name = "local_driver_token_restart"
 path = "tests/local_driver_token_restart.rs"
 required-features = ["e2e"]

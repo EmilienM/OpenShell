@@ -28,6 +28,7 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
+use openshell_core::driver_utils::LABEL_GATEWAY_ID;
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -53,6 +54,10 @@ use openshell_core::proto::{
 use openshell_core::rpc_error::{is_mutation_lock_timeout, rebuild_with_message};
 use openshell_core::telemetry::TelemetryComputeDriver;
 use openshell_core::{ObjectLabels, ObjectWorkspace, SetResourceVersion};
+use openshell_ocsf::{
+    ActionId, ActivityId, DispositionId, Process as OcsfProcess, ProcessActivityBuilder,
+    SeverityId, StatusId,
+};
 use prost::Message;
 use std::collections::HashMap;
 use std::fmt;
@@ -134,6 +139,7 @@ use traced_driver::TracedDriver;
 
 const LIFECYCLE_SWEEP_PAGE_SIZE: u32 = 1000;
 const SHUTDOWN_STOP_CONCURRENCY: usize = 16;
+const STARTUP_ORPHAN_RECLAIM_CONCURRENCY: usize = 8;
 
 /// Instrumenting wrapper around the compute driver.
 mod traced_driver {
@@ -1374,6 +1380,10 @@ pub struct ComputeRuntime {
     mutation_locks: Arc<LocalMutationLocks>,
     lifecycle_gates: Arc<LifecycleGateRegistry>,
     replica_id: String,
+    /// Identity this gateway deployment stamps on the resources its compute
+    /// driver creates. The startup orphan sweep matches driver resources
+    /// against this value.
+    gateway_instance_id: String,
     /// Gateway-issued staging slots for rootfs tar archives. Shared across
     /// clones: `ServerState` holds `ComputeRuntime` by value, so a per-clone
     /// table would make a token minted on one clone invisible to another.
@@ -1500,6 +1510,7 @@ impl ComputeRuntime {
             mutation_locks: Arc::new(LocalMutationLocks::new()),
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
             replica_id: lease::replica_id(),
+            gateway_instance_id: String::new(),
             rootfs_tar_staging,
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
@@ -1685,6 +1696,15 @@ impl ComputeRuntime {
         driver: Option<SharedComputeDriverConfigurationUpdates>,
     ) -> Self {
         self.image_update_driver = driver;
+        self
+    }
+
+    /// Record the identity this deployment stamps on driver-created
+    /// resources. It is the same value the driver receives through the launch
+    /// `Configure` protocol, so store it once here rather than passing it
+    /// alongside every startup call.
+    pub(crate) fn with_gateway_instance_id(mut self, gateway_instance_id: &str) -> Self {
+        self.gateway_instance_id = gateway_instance_id.to_string();
         self
     }
 
@@ -5044,6 +5064,123 @@ impl ComputeRuntime {
         self.recover_pending_sandbox_updates().await
     }
 
+    /// Remove driver-owned sandbox resources that this gateway deployment
+    /// created but has no record of.
+    ///
+    /// A gateway that starts with a fresh database still shares its driver
+    /// with the resources its previous instance left behind. Those resources
+    /// carry this deployment's `openshell.ai/gateway-id` label, so the sweep
+    /// reclaims exactly the listed resources with that label and no store
+    /// record. Resources from another gateway deployment, unlabeled resources,
+    /// and resources with a record are left alone.
+    ///
+    /// The sweep runs only on single-replica stores. A multi-replica gateway
+    /// coordinates through the database, where a fresh database is not
+    /// evidence that the listed resources are orphans. Each removal goes
+    /// through the detached, idempotent driver delete used for resources
+    /// discovered gone out-of-band: it never awaits the driver while holding
+    /// a wider lock, it yields to an in-flight lifecycle operation, and it
+    /// keeps a fixed number of driver deletes
+    /// (`STARTUP_ORPHAN_RECLAIM_CONCURRENCY`) in flight no matter how many
+    /// orphans are listed. The removal event and metric are reported only
+    /// after the driver confirms the delete.
+    ///
+    /// Called once during gateway startup, after persisted sandboxes restart.
+    pub async fn reclaim_orphaned_driver_resources(&self) -> Result<(), String> {
+        if !self.store.is_single_replica() {
+            debug!("Skipping the startup orphan sweep on a multi-replica store");
+            return Ok(());
+        }
+        let listed = self
+            .driver
+            .call(
+                openshell_otel::rpc::LIST_SANDBOXES,
+                None,
+                |driver| async move {
+                    driver
+                        .list_sandboxes(Request::new(ListSandboxesRequest {}))
+                        .await
+                },
+            )
+            .await
+            .map_err(|status| {
+                format!("list driver sandboxes for the startup orphan sweep: {status}")
+            })?
+            .into_inner()
+            .sandboxes;
+
+        // One query instead of one store round trip per listed resource. A
+        // failure leaves the set of recorded sandboxes unknown, so the sweep
+        // must not delete anything.
+        let recorded = self
+            .list_persisted_sandbox_ids("the startup orphan sweep")
+            .await?
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>();
+
+        debug!(
+            gateway_instance_id = %self.gateway_instance_id,
+            label = LABEL_GATEWAY_ID,
+            listed = listed.len(),
+            "Sweeping driver resources for this gateway deployment's orphans"
+        );
+
+        let reclaim_permits = Arc::new(tokio::sync::Semaphore::new(
+            STARTUP_ORPHAN_RECLAIM_CONCURRENCY,
+        ));
+        let mut scheduled = 0_usize;
+        for sandbox in listed {
+            if sandbox.labels.get(LABEL_GATEWAY_ID).map(String::as_str)
+                != Some(self.gateway_instance_id.as_str())
+            {
+                continue;
+            }
+            if recorded.contains(&sandbox.id) {
+                continue;
+            }
+            if !self.spawn_orphan_reclaim_cleanup(sandbox, reclaim_permits.clone()) {
+                continue;
+            }
+            scheduled += 1;
+        }
+        if scheduled > 0 {
+            info!(
+                gateway_instance_id = %self.gateway_instance_id,
+                scheduled, "Scheduled reclamation of orphaned driver resources at gateway startup"
+            );
+        }
+        Ok(())
+    }
+
+    /// Report one reclaimed orphan as a gateway-origin process removal.
+    ///
+    /// A routine reclaim is the expected outcome of a deployment that
+    /// recreates its database, so it is informational rather than a security
+    /// finding.
+    fn emit_orphan_reclaimed_event(sandbox: &DriverSandbox) {
+        let event =
+            ProcessActivityBuilder::new(&crate::gateway_ocsf::context(&sandbox.id, &sandbox.name))
+                .activity(ActivityId::Close)
+                .action(ActionId::Modified)
+                .disposition(DispositionId::Deleted)
+                .severity(SeverityId::Informational)
+                .status(StatusId::Success)
+                .process(OcsfProcess::new(
+                    "openshell-gateway",
+                    i64::from(std::process::id()),
+                ))
+                .actor_process(OcsfProcess::new(
+                    "openshell-gateway",
+                    i64::from(std::process::id()),
+                ))
+                .message(format!(
+                    "Removed orphaned sandbox resource {} at gateway startup",
+                    sandbox.name
+                ))
+                .build();
+        openshell_ocsf::ocsf_emit!(event);
+    }
+
     async fn recover_persisted_lifecycle_transitions(&self) -> Result<(), String> {
         let sandbox_ids = self
             .list_persisted_sandbox_ids("lifecycle recovery")
@@ -7104,7 +7241,9 @@ impl ComputeRuntime {
     /// that wider scope. The gate itself is held for the background call's
     /// duration, so this still can't race a concurrent request-side
     /// operation — only the potentially-slow RPC is backgrounded.
-    fn spawn_driver_sandbox_cleanup(&self, sandbox_id: &str, sandbox_name: &str) {
+    ///
+    /// Returns whether the background cleanup was spawned.
+    fn spawn_driver_sandbox_cleanup(&self, sandbox_id: &str, sandbox_name: &str) -> bool {
         let gate = self.lifecycle_gates.gate_for(sandbox_id);
         let Ok(guard) = gate.try_lock_owned() else {
             debug!(
@@ -7112,7 +7251,7 @@ impl ComputeRuntime {
                 sandbox_name,
                 "Skipping driver cleanup while a lifecycle operation is already in flight for this sandbox"
             );
-            return;
+            return false;
         };
 
         let runtime = self.clone();
@@ -7124,6 +7263,60 @@ impl ComputeRuntime {
                 .call_driver_delete_sandbox(&sandbox_id, &sandbox_name)
                 .await;
         });
+        true
+    }
+
+    /// Spawn one bounded, detached driver delete for a listed orphan.
+    ///
+    /// This mirrors [`Self::spawn_driver_sandbox_cleanup`] but serves the
+    /// startup orphan sweep, which can find hundreds of resources after a
+    /// database reset. It yields to an in-flight lifecycle operation the same
+    /// way, and it holds one of the sweep's shared `permits` for the driver
+    /// call's duration so the sweep never floods the driver or its socket.
+    /// The removal event and metric are reported only after the driver
+    /// confirms the delete.
+    ///
+    /// Returns whether the background cleanup was spawned.
+    fn spawn_orphan_reclaim_cleanup(
+        &self,
+        sandbox: DriverSandbox,
+        permits: Arc<tokio::sync::Semaphore>,
+    ) -> bool {
+        let gate = self.lifecycle_gates.gate_for(&sandbox.id);
+        let Ok(guard) = gate.try_lock_owned() else {
+            debug!(
+                sandbox_id = %sandbox.id,
+                sandbox_name = %sandbox.name,
+                "Skipping driver cleanup while a lifecycle operation is already in flight for this sandbox"
+            );
+            return false;
+        };
+
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _guard = guard;
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            match runtime
+                .try_driver_delete_sandbox(&sandbox.id, &sandbox.name)
+                .await
+            {
+                Ok(_) => {
+                    Self::emit_orphan_reclaimed_event(&sandbox);
+                    crate::gateway_metrics::record_startup_gc_reclaimed(1);
+                }
+                Err(status) => {
+                    warn!(
+                        sandbox_id = %sandbox.id,
+                        sandbox_name = %sandbox.name,
+                        error = %status,
+                        "Failed to reclaim an orphaned driver resource at gateway startup"
+                    );
+                }
+            }
+        });
+        true
     }
 
     /// `DeleteSandbox` is idempotent: drivers must reclaim owned
@@ -9521,6 +9714,7 @@ pub fn new_test_runtime_with_driver(
         mutation_locks: Arc::new(LocalMutationLocks::new()),
         lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
         replica_id: "test-replica".to_string(),
+        gateway_instance_id: "instance-a".to_string(),
         rootfs_tar_staging: Arc::new(rootfs_tar::RootfsTarStagingRegistry::disabled()),
         restart_authority: Arc::new(OnceLock::new()),
         restart_notify: Arc::new(Notify::new()),
@@ -9733,6 +9927,7 @@ mod tests {
     mod suspend_resume;
 
     use super::*;
+    use crate::persistence::test_postgres::TestSchema;
     use crate::policy_store::PolicyStoreExt;
     use futures::stream;
     use openshell_core::proto::SandboxPolicy as PublicSandboxPolicy;
@@ -10137,6 +10332,7 @@ mod tests {
             Result<openshell_core::proto::compute::v1::ResolveSupervisorAppEndpointResponse, Code>,
         >,
         listed_sandboxes: Vec<DriverSandbox>,
+        list_sandboxes_error: Option<Status>,
         current_sandboxes: Vec<DriverSandbox>,
         workspace_rpcs_unimplemented: bool,
         omit_protocol_metadata: bool,
@@ -10145,6 +10341,22 @@ mod tests {
         validated_sandboxes: TestMutex<Vec<DriverSandbox>>,
         create_calls: AtomicUsize,
         created_sandboxes: TestMutex<Vec<DriverSandbox>>,
+        deleted_sandboxes: TestMutex<Vec<String>>,
+        delete_sandbox_error: Option<Status>,
+        delete_yields: usize,
+        delete_attempts: AtomicUsize,
+        delete_in_flight: AtomicUsize,
+        delete_peak_in_flight: AtomicUsize,
+    }
+
+    impl TestDriver {
+        fn delete_attempts(&self) -> usize {
+            self.delete_attempts.load(Ordering::SeqCst)
+        }
+
+        fn delete_peak_in_flight(&self) -> usize {
+            self.delete_peak_in_flight.load(Ordering::SeqCst)
+        }
     }
 
     #[tonic::async_trait]
@@ -10247,6 +10459,9 @@ mod tests {
             tonic::Response<openshell_core::proto::compute::v1::ListSandboxesResponse>,
             Status,
         > {
+            if let Some(error) = self.list_sandboxes_error.clone() {
+                return Err(error);
+            }
             Ok(tonic::Response::new(
                 openshell_core::proto::compute::v1::ListSandboxesResponse {
                     sandboxes: self.listed_sandboxes.clone(),
@@ -10291,11 +10506,29 @@ mod tests {
 
         async fn delete_sandbox(
             &self,
-            _request: Request<DeleteSandboxRequest>,
+            request: Request<DeleteSandboxRequest>,
         ) -> Result<tonic::Response<DeleteSandboxResponse>, Status> {
-            Ok(tonic::Response::new(DeleteSandboxResponse {
-                deleted: true,
-            }))
+            let request = request.into_inner();
+            self.delete_attempts.fetch_add(1, Ordering::SeqCst);
+            let in_flight = self.delete_in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            self.delete_peak_in_flight
+                .fetch_max(in_flight, Ordering::SeqCst);
+            for _ in 0..self.delete_yields {
+                tokio::task::yield_now().await;
+            }
+            let result = if let Some(error) = self.delete_sandbox_error.clone() {
+                Err(error)
+            } else {
+                self.deleted_sandboxes
+                    .lock()
+                    .expect("deleted sandbox observation lock poisoned")
+                    .push(request.sandbox_id);
+                Ok(tonic::Response::new(DeleteSandboxResponse {
+                    deleted: true,
+                }))
+            };
+            self.delete_in_flight.fetch_sub(1, Ordering::SeqCst);
+            result
         }
 
         async fn watch_sandboxes(
@@ -11029,6 +11262,14 @@ mod tests {
         driver_name: &str,
     ) -> ComputeRuntime {
         let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
+        test_runtime_with_store(driver, driver_name, store)
+    }
+
+    fn test_runtime_with_store(
+        driver: SharedComputeDriver,
+        driver_name: &str,
+        store: Arc<Store>,
+    ) -> ComputeRuntime {
         ComputeRuntime {
             isolation_backend: None,
             driver: TracedDriver::new(driver, "test-driver".to_string()),
@@ -11067,6 +11308,7 @@ mod tests {
             mutation_locks: Arc::new(LocalMutationLocks::new()),
             lifecycle_gates: Arc::new(LifecycleGateRegistry::default()),
             replica_id: "test-replica".to_string(),
+            gateway_instance_id: "instance-a".to_string(),
             rootfs_tar_staging: Arc::new(rootfs_tar::RootfsTarStagingRegistry::disabled()),
             restart_authority: Arc::new(OnceLock::new()),
             restart_notify: Arc::new(Notify::new()),
@@ -13625,6 +13867,319 @@ mod tests {
     async fn sqlite_store_is_single_replica() {
         let store = Arc::new(Store::connect("sqlite::memory:").await.unwrap());
         assert!(store.is_single_replica());
+    }
+
+    /// A driver snapshot carrying the ownership label a compute driver stamps
+    /// on the resources one gateway deployment created.
+    fn labeled_driver_sandbox(id: &str, name: &str, gateway_instance_id: &str) -> DriverSandbox {
+        DriverSandbox {
+            id: id.to_string(),
+            name: name.to_string(),
+            labels: HashMap::from([(
+                LABEL_GATEWAY_ID.to_string(),
+                gateway_instance_id.to_string(),
+            )]),
+            ..Default::default()
+        }
+    }
+
+    async fn wait_for_deleted_sandboxes(driver: &TestDriver, expected: usize) -> Vec<String> {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let deleted = driver
+                    .deleted_sandboxes
+                    .lock()
+                    .expect("deleted sandbox observation lock poisoned")
+                    .clone();
+                if deleted.len() >= expected {
+                    return deleted;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the startup orphan sweep should issue driver deletes")
+    }
+
+    /// Wait until the startup sweep reports `expected` confirmed reclaims.
+    ///
+    /// The sweep increments the counter only after the driver confirms a
+    /// delete, so waiting on it also proves the removal event was emitted.
+    async fn wait_for_startup_gc_reclaimed(
+        read_reclaimed: Box<dyn Fn() -> Option<i64> + Send + Sync>,
+        expected: i64,
+    ) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if read_reclaimed() == Some(expected) {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the startup orphan sweep should report a confirmed reclaim");
+    }
+
+    #[tokio::test]
+    async fn startup_gc_reclaims_labeled_sandbox_resources_without_a_store_record() {
+        let metrics = crate::gateway_metrics::MetricsCapture::install();
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let driver = Arc::new(TestDriver {
+            listed_sandboxes: vec![labeled_driver_sandbox("sb-orphan", "orphan", "instance-a")],
+            ..Default::default()
+        });
+        let runtime = test_runtime(driver.clone()).await;
+
+        let _events = capture.install();
+        runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect("the startup orphan sweep succeeds");
+
+        assert_eq!(
+            wait_for_deleted_sandboxes(&driver, 1).await,
+            vec!["sb-orphan".to_string()]
+        );
+        wait_for_startup_gc_reclaimed(
+            metrics.value_reader(crate::gateway_metrics::STARTUP_GC_RECLAIMED_TOTAL),
+            1,
+        )
+        .await;
+
+        let events = capture.json_events();
+        assert_eq!(
+            events.len(),
+            1,
+            "one removal event per reclaimed resource: {events:?}"
+        );
+        // The vendored OCSF schemas carry Process Activity only with the
+        // container profile, which a gateway-origin event never has, so assert
+        // the class shape directly rather than calling openshell-ocsf-validate.
+        let event = &events[0];
+        assert_eq!(event["class_uid"], 1007);
+        assert_eq!(event["activity_id"], 2);
+        assert_eq!(event["action_id"], 4);
+        assert_eq!(event["disposition_id"], 5);
+        assert_eq!(event["severity_id"], 1);
+        assert_eq!(event["status_id"], 1);
+        assert_eq!(event["unmapped"]["sandbox_id"], "sb-orphan");
+        assert!(
+            events.iter().all(|event| event["class_uid"] != 2004),
+            "a routine reclaim must not raise a detection finding"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_gc_bounds_driver_delete_concurrency() {
+        let orphan_count = STARTUP_ORPHAN_RECLAIM_CONCURRENCY * 3;
+        let listed = (0..orphan_count)
+            .map(|index| {
+                labeled_driver_sandbox(
+                    &format!("sb-orphan-{index}"),
+                    &format!("orphan-{index}"),
+                    "instance-a",
+                )
+            })
+            .collect();
+        let driver = Arc::new(TestDriver {
+            listed_sandboxes: listed,
+            delete_yields: 1,
+            ..Default::default()
+        });
+        let runtime = test_runtime(driver.clone()).await;
+
+        runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect("the startup orphan sweep succeeds");
+        wait_for_deleted_sandboxes(&driver, orphan_count).await;
+
+        assert!(
+            driver.delete_peak_in_flight() <= STARTUP_ORPHAN_RECLAIM_CONCURRENCY,
+            "the sweep issued {} concurrent driver deletes, above the cap of {}",
+            driver.delete_peak_in_flight(),
+            STARTUP_ORPHAN_RECLAIM_CONCURRENCY,
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_gc_reports_only_driver_confirmed_reclaims() {
+        let metrics = crate::gateway_metrics::MetricsCapture::install();
+        let capture = openshell_ocsf::test_support::OcsfCapture::default();
+        let driver = Arc::new(TestDriver {
+            listed_sandboxes: vec![labeled_driver_sandbox("sb-orphan", "orphan", "instance-a")],
+            delete_sandbox_error: Some(Status::unavailable("driver unavailable")),
+            ..Default::default()
+        });
+        let runtime = test_runtime(driver.clone()).await;
+
+        {
+            let _events = capture.install();
+            runtime
+                .reclaim_orphaned_driver_resources()
+                .await
+                .expect("the startup orphan sweep succeeds");
+            tokio::time::timeout(Duration::from_secs(1), async {
+                while driver.delete_attempts() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the startup orphan sweep should attempt the driver delete");
+            // Let the failed task finish its error branch.
+            for _ in 0..3 {
+                tokio::task::yield_now().await;
+            }
+        }
+
+        assert!(
+            metrics
+                .value(crate::gateway_metrics::STARTUP_GC_RECLAIMED_TOTAL)
+                .is_none(),
+            "a failed driver delete must not count as a reclaim"
+        );
+        assert!(
+            capture.json_events().is_empty(),
+            "a failed driver delete must not emit a removal event"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_gc_leaves_foreign_unlabeled_and_recorded_sandboxes_alone() {
+        let driver = Arc::new(TestDriver {
+            listed_sandboxes: vec![
+                labeled_driver_sandbox("sb-foreign", "foreign", "instance-b"),
+                DriverSandbox {
+                    id: "sb-unlabeled".to_string(),
+                    name: "unlabeled".to_string(),
+                    ..Default::default()
+                },
+                labeled_driver_sandbox("sb-recorded", "recorded", "instance-a"),
+            ],
+            ..Default::default()
+        });
+        let runtime = test_runtime(driver.clone()).await;
+        runtime
+            .store
+            .put_message(&sandbox_record(
+                "sb-recorded",
+                "recorded",
+                SandboxPhase::Ready,
+            ))
+            .await
+            .unwrap();
+
+        runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect("the startup orphan sweep succeeds");
+
+        tokio::task::yield_now().await;
+        assert!(
+            driver
+                .deleted_sandboxes
+                .lock()
+                .expect("deleted sandbox observation lock poisoned")
+                .is_empty(),
+            "only this deployment's unrecorded resources may be reclaimed"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_gc_reports_a_driver_list_failure_without_aborting() {
+        // Startup treats a failed driver list as a warning and continues, so
+        // the sweep itself must surface the error instead of panicking or
+        // silently reporting success.
+        let driver = Arc::new(TestDriver {
+            list_sandboxes_error: Some(Status::unavailable("driver unavailable")),
+            ..Default::default()
+        });
+        let runtime = test_runtime(driver.clone()).await;
+
+        let error = runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect_err("a failed driver list must surface as an error");
+
+        assert!(
+            error.contains("list driver sandboxes for the startup orphan sweep"),
+            "the error must identify the startup orphan sweep: {error}"
+        );
+        assert!(
+            error.contains("driver unavailable"),
+            "the error must retain the driver status: {error}"
+        );
+    }
+
+    #[tokio::test]
+    async fn startup_gc_skips_a_sandbox_with_an_in_flight_lifecycle_operation() {
+        let driver = Arc::new(TestDriver {
+            listed_sandboxes: vec![labeled_driver_sandbox("sb-busy", "busy", "instance-a")],
+            ..Default::default()
+        });
+        let runtime = test_runtime(driver.clone()).await;
+        let lifecycle = runtime
+            .lifecycle_gates
+            .try_lock_for("sb-busy")
+            .expect("the lifecycle gate is free");
+
+        runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect("the startup orphan sweep succeeds");
+        tokio::task::yield_now().await;
+        assert!(
+            driver
+                .deleted_sandboxes
+                .lock()
+                .expect("deleted sandbox observation lock poisoned")
+                .is_empty(),
+            "the sweep must yield to an in-flight lifecycle operation"
+        );
+
+        drop(lifecycle);
+        runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect("the startup orphan sweep succeeds");
+        assert_eq!(
+            wait_for_deleted_sandboxes(&driver, 1).await,
+            vec!["sb-busy".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a disposable PostgreSQL database in OPENSHELL_TEST_POSTGRES_URL; run mise run test:rust:postgres"]
+    async fn startup_gc_is_skipped_on_a_multi_replica_store() {
+        let schema = TestSchema::create("startup_gc").await;
+        let driver = Arc::new(TestDriver {
+            listed_sandboxes: vec![labeled_driver_sandbox("sb-orphan", "orphan", "instance-a")],
+            ..Default::default()
+        });
+        let runtime = test_runtime_with_store(
+            driver.clone(),
+            "test-driver",
+            Arc::new(schema.connect_store().await),
+        );
+
+        runtime
+            .reclaim_orphaned_driver_resources()
+            .await
+            .expect("the startup orphan sweep succeeds");
+
+        tokio::task::yield_now().await;
+        assert!(
+            driver
+                .deleted_sandboxes
+                .lock()
+                .expect("deleted sandbox observation lock poisoned")
+                .is_empty(),
+            "a multi-replica store must not run the startup orphan sweep"
+        );
+
+        runtime.store.close().await;
+        schema.drop_schema().await;
     }
 
     #[test]

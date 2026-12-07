@@ -44,6 +44,7 @@ pub const MUTATION_LOCK_TIMEOUTS_TOTAL: &str = "openshell_server_mutation_lock_t
 pub const MUTATION_LOCK_ERRORS_TOTAL: &str = "openshell_server_mutation_lock_errors_total";
 pub const PROVISIONING_DEADLINE_SKIPS_TOTAL: &str =
     "openshell_server_provisioning_deadline_skips_total";
+pub const STARTUP_GC_RECLAIMED_TOTAL: &str = "openshell_server_startup_gc_reclaimed_total";
 // Histograms (explicit buckets, see BUCKETED_HISTOGRAMS)
 pub const RELAY_CLAIM_DURATION_SECONDS: &str = "openshell_server_relay_claim_duration_seconds";
 pub const PEER_REQUEST_DURATION_SECONDS: &str = "openshell_server_peer_request_duration_seconds";
@@ -348,6 +349,11 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         Unit::Count,
         "Times the provisioning deadline scan skipped a sandbox because its local mutation locks were busy."
     );
+    describe_counter!(
+        STARTUP_GC_RECLAIMED_TOTAL,
+        Unit::Count,
+        "Driver-owned sandbox resources removed at gateway startup because this gateway deployment created them but had no sandbox record for them."
+    );
     describe_histogram!(
         RELAY_CLAIM_DURATION_SECONDS,
         Unit::Seconds,
@@ -437,6 +443,7 @@ pub fn describe_and_initialize(relay: RelayCapacity, mutation_lock_connections: 
         counter!(PROVISIONING_DEADLINE_SKIPS_TOTAL, LABEL_OVERDUE => overdue_label(overdue))
             .increment(0);
     }
+    counter!(STARTUP_GC_RECLAIMED_TOTAL).increment(0);
     for outcome in warm_pool::OUTCOMES {
         counter!(warm_pool::CLAIMS_TOTAL, warm_pool::LABEL_OUTCOME => outcome).increment(0);
     }
@@ -567,6 +574,13 @@ pub fn record_lock_error(scope: LockScope) {
 pub fn record_provisioning_deadline_skip(overdue: bool) {
     counter!(PROVISIONING_DEADLINE_SKIPS_TOTAL, LABEL_OVERDUE => overdue_label(overdue))
         .increment(1);
+}
+
+/// Startup reclaimed `count` driver-owned sandbox resources that had no store record.
+pub fn record_startup_gc_reclaimed(count: usize) {
+    if count > 0 {
+        counter!(STARTUP_GC_RECLAIMED_TOTAL).increment(count as u64);
+    }
 }
 
 const fn overdue_label(overdue: bool) -> &'static str {
@@ -773,6 +787,7 @@ mod tests {
                 "openshell_server_provisioning_deadline_skips_total{overdue=\"true\"}",
                 0,
             ),
+            ("openshell_server_startup_gc_reclaimed_total", 0),
             ("openshell_warm_pool_claims_total{outcome=\"warm\"}", 0),
             ("openshell_warm_pool_claims_total{outcome=\"cold\"}", 0),
             ("openshell_warm_pool_claims_total{outcome=\"error\"}", 0),
@@ -806,6 +821,17 @@ mod tests {
                 .render()
                 .contains("# HELP openshell_server_supervisor_sessions ")
         );
+    }
+
+    #[test]
+    fn record_startup_gc_reclaimed_counts_only_actual_reclaims() {
+        let metrics = MetricsCapture::install();
+        describe_and_initialize(RelayCapacity { per_replica: 256 }, None);
+        record_startup_gc_reclaimed(0);
+        assert_eq!(metrics.value(STARTUP_GC_RECLAIMED_TOTAL), Some(0));
+
+        record_startup_gc_reclaimed(3);
+        assert_eq!(metrics.value(STARTUP_GC_RECLAIMED_TOTAL), Some(3));
     }
 
     #[test]

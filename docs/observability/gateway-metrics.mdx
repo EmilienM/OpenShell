@@ -258,6 +258,17 @@ combinations, and three other peer operations with `relay_kind="none"`. Other ou
 and every histogram, appear after their first sample, so write alert expressions
 that tolerate absent series.
 
+## Startup Cleanup Metrics
+
+A gateway with a single-replica store sweeps its compute driver at startup and
+removes resources that carry its own gateway instance ID but have no sandbox
+record. [Recover Orphaned Sandbox Resources](/how-it-works/sandboxes/overview#recover-orphaned-sandbox-resources)
+describes when the sweep runs and how to clean up the rest by hand.
+
+| Metric | Type | Labels | Description |
+|---|---|---|---|
+| `openshell_server_startup_gc_reclaimed_total` | Counter | None | Driver-owned sandbox resources this gateway deployment reclaimed at startup. A steady nonzero rate means the gateway is starting repeatedly with a fresh database while its driver keeps the previous run's resources. |
+
 ## Request and Readiness Metrics
 
 The gateway also records every API request and its background database check:

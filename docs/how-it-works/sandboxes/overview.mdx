@@ -1229,6 +1229,38 @@ When a multi-sandbox delete fails for one entry, the CLI reports that sandbox's
 failure and continues with the remaining names. The command exits with an error
 after it attempts every requested deletion if any entry failed.
 
+### Recover Orphaned Sandbox Resources
+
+A gateway can stop after it accepts a delete but before its compute driver removes the workload. On the next start, the gateway re-issues the idempotent driver delete for every sandbox record left in `Deleting`. If the driver reports the compute already absent, the gateway removes the record. Otherwise the record disappears when the driver reports the deletion.
+
+A deployment that recreates its database between runs leaves no record at all. The Docker and Podman compute drivers stamp a stable `openshell.ai/gateway-id` label on the sandbox containers they create, and the Docker driver also stamps it on runtime volumes. The label value is minted once per gateway name in `$XDG_STATE_HOME/openshell/instances/<gateway-name>.id` (`~/.local/state` when the variable is unset) and survives database resets. At startup, a single-replica gateway lists its driver's sandboxes and removes the resources that carry its own instance ID and have no sandbox record. Resources with a different instance ID, unlabeled resources, and resources with a record are left alone.
+
+The Kubernetes driver also sets `openshell.ai/gateway-id`, but from the operator-configured `gateway_jwt.gateway_id` (default `openshell`) rather than the state-directory instance ID. The startup sweep matches only the state-directory value, so it does not reclaim Kubernetes resources.
+
+The startup sweep covers only the configured compute driver and a single-replica store such as SQLite. The Docker driver lists managed containers in its configured sandbox namespace; the Podman driver lists every managed sandbox container on the daemon. Docker resources left under a sandbox namespace the gateway no longer uses, and resources created by a driver that does not stamp the label, need manual cleanup. A gateway that loses the instance-ID lock to another gateway with the same name, or that cannot write its state directory, runs with an ephemeral identity; the resources it creates carry an ID that dies with the process and never matches a later sweep. A compute driver started without a gateway identity stamps no gateway ID at all. Both kinds of leftovers also need the manual cleanup below. Each confirmed reclaim emits an OCSF process removal event and increments `openshell_server_startup_gc_reclaimed_total`.
+
+Stop the gateway before you clean up its resources by hand. List what it left behind:
+
+```shell
+docker ps -a --filter label=openshell.ai/managed-by=openshell
+```
+
+Remove the containers of one gateway deployment by its instance ID:
+
+```shell
+docker rm -f $(docker ps -aq --filter label=openshell.ai/managed-by=openshell --filter label=openshell.ai/gateway-id=<gateway-instance-id>)
+```
+
+The Podman driver uses the `openshell.managed=true` label:
+
+```shell
+podman rm -f $(podman ps -aq --filter label=openshell.managed=true --filter label=openshell.ai/gateway-id=<gateway-instance-id>)
+```
+
+Sandboxes created before the gateway stamped the label carry no `openshell.ai/gateway-id`. Remove them by scoping on the managed-by label alone.
+
+Startup cleanup of auxiliary containers and volumes uses the same label scope. Auxiliary resources created by a binary that predates the label are therefore no longer removed automatically; delete them with the same commands, adding `docker volume ls -q --filter label=openshell.ai/managed-by=openshell` for volumes.
+
 ## Sandbox Lifecycle
 
 Every sandbox moves through a defined set of phases:

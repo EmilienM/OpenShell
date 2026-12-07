@@ -134,6 +134,30 @@ impl ManagedGateway {
         Ok(())
     }
 
+    /// Kill the gateway immediately, skipping its shutdown sweep.
+    ///
+    /// Tests that must leave driver resources behind after a gateway death use
+    /// this instead of [`Self::stop`], whose graceful path stops sandboxes.
+    pub fn kill(&self) -> Result<(), String> {
+        let Some(pid) = self.current_pid()? else {
+            return Ok(());
+        };
+        if !process_running(pid)? {
+            let _ = fs::remove_file(&self.pid_file);
+            return Ok(());
+        }
+
+        send_signal(pid, Some("-9"))?;
+        for _ in 0..100 {
+            if !process_running(pid)? {
+                let _ = fs::remove_file(&self.pid_file);
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        Err(format!("gateway process {pid} did not exit after SIGKILL"))
+    }
+
     fn current_pid(&self) -> Result<Option<u32>, String> {
         let Ok(raw) = fs::read_to_string(&self.pid_file) else {
             return Ok(None);
