@@ -8238,6 +8238,8 @@ pub fn driver_sandbox_from_public(
             .as_ref()
             .map(|status| driver_status_from_public(status, sandbox.object_name())),
         workspace: sandbox.object_workspace().to_string(),
+        // Observed labels only: a create request carries none.
+        labels: HashMap::default(),
     })
 }
 
@@ -14335,6 +14337,7 @@ mod tests {
                 deleting: false,
                 ..Default::default()
             }),
+            labels: HashMap::default(),
         }
     }
 
@@ -17034,6 +17037,7 @@ mod tests {
                     ..Default::default()
                 }),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -18837,6 +18841,7 @@ mod tests {
                 spec: None,
                 status: None,
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -18886,6 +18891,7 @@ mod tests {
                     "VM is starting",
                 ))),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19485,6 +19491,7 @@ mod tests {
                 workspace: String::new(),
                 spec: None,
                 status: Some(make_ready_driver_status()),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19523,6 +19530,7 @@ mod tests {
                 workspace: String::new(),
                 spec: None,
                 status: Some(make_ready_driver_status()),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19561,6 +19569,7 @@ mod tests {
                     "Starting",
                     "VM is starting",
                 ))),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19595,6 +19604,7 @@ mod tests {
                     "ImagePullBackOff",
                     "Failed to pull image",
                 ))),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19666,6 +19676,7 @@ mod tests {
                 workspace: "default".to_string(),
                 spec: None,
                 status: Some(make_ready_driver_status()),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19700,6 +19711,7 @@ mod tests {
                 workspace: "default".to_string(),
                 spec: None,
                 status: Some(make_deleting_driver_status()),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -19741,6 +19753,7 @@ mod tests {
                     ..Default::default()
                 }),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             }],
             current_sandboxes: vec![DriverSandbox {
                 id: "sb-1".to_string(),
@@ -19763,6 +19776,7 @@ mod tests {
                     ..Default::default()
                 }),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             }],
             ..Default::default()
         }))
@@ -19972,6 +19986,7 @@ mod tests {
                     "Pod exists with phase: Pending; Service Exists",
                 ))),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             }],
             current_sandboxes: vec![DriverSandbox {
                 id: "sb-1".to_string(),
@@ -19986,6 +20001,7 @@ mod tests {
                     transition_time: None,
                 })),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             }],
             ..Default::default()
         }))
@@ -20029,6 +20045,7 @@ mod tests {
                     ..Default::default()
                 }),
                 workspace: "default".to_string(),
+                labels: HashMap::default(),
             }],
             ..Default::default()
         }))
@@ -22193,6 +22210,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                     "Provisioning",
                 ))),
                 workspace: "team-ml".to_string(),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
@@ -22218,6 +22236,7 @@ endpoint = { kind = "unix", socket_path = "/run/agent-substrate/isolation.sock" 
                     "Provisioning",
                 ))),
                 workspace: "different-workspace".to_string(),
+                labels: HashMap::default(),
             })
             .await
             .unwrap();
