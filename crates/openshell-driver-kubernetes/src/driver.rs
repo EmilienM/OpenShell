@@ -7816,6 +7816,13 @@ fn sandbox_from_object(namespace: &str, obj: DynamicObject) -> Result<(String, S
         .clone()
         .unwrap_or_else(|| namespace.to_string());
     let status = status_from_object(&obj);
+    // Observed labels, not the caller's template labels.
+    let labels = obj
+        .metadata
+        .labels
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
 
     Ok((
         kube_name,
@@ -7826,6 +7833,7 @@ fn sandbox_from_object(namespace: &str, obj: DynamicObject) -> Result<(String, S
             spec: None,
             status,
             workspace,
+            labels,
         },
     ))
 }
@@ -17554,6 +17562,10 @@ mod tests {
                         LABEL_MANAGED_BY.to_string(),
                         LABEL_MANAGED_BY_VALUE.to_string(),
                     ),
+                    (
+                        "openshell.ai/gateway-id".to_string(),
+                        "gateway-instance-1".to_string(),
+                    ),
                 ])),
                 ..Default::default()
             },
@@ -17565,6 +17577,14 @@ mod tests {
         assert_eq!(sandbox.name, "work");
         assert_eq!(sandbox.workspace, "alpha");
         assert_eq!(sandbox.id, "uuid-123");
+        // Observed labels are reported, not just the fields the driver parses.
+        assert_eq!(
+            sandbox
+                .labels
+                .get("openshell.ai/gateway-id")
+                .map(String::as_str),
+            Some("gateway-instance-1")
+        );
     }
 
     #[test]
