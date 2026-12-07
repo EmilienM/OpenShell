@@ -102,6 +102,10 @@ Operation labels use fixed names and object types. Each backend call counts once
 
 For [template warm capacity](/how-it-works/sandboxes/templates#request-warm-capacity), use `openshell_warm_pool_claims_total` to compare warm and cold claims and `openshell_warm_pool_claim_duration_seconds` to measure claim latency. The gateway holding the reconciler lease reports `openshell_warm_pool_spares` by state and `openshell_warm_pool_paused_pools`. Sum claim rates and spare counts across gateway pods. Check `openshell_warm_pool_observation_incomplete` before interpreting spare counts.
 
+### Startup Cleanup
+
+A gateway with a single-replica store reports `openshell_server_startup_gc_reclaimed_total` for each driver resource it reclaims at startup because the resource carries its own gateway instance ID but has no sandbox record. A steady nonzero rate means the gateway is starting repeatedly with a fresh database while its driver keeps the previous run's resources. See [Recover Orphaned Sandbox Resources](/how-it-works/sandboxes/overview#recover-orphaned-sandbox-resources).
+
 ## Supervisor Metrics
 
 Each supervisor reports metrics across the sandboxes it serves.
