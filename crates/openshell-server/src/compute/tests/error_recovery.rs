@@ -5,6 +5,7 @@
 
 use super::*;
 use crate::auth::sandbox_session::PersistedSandboxIdentity;
+use crate::storage_proto::StoredSandboxImageUpdate;
 use openshell_core::proto::ConfigurationAdmissionState;
 
 async fn stored(runtime: &ComputeRuntime, id: &str) -> Sandbox {
@@ -647,6 +648,235 @@ async fn watch_update_retry_revalidates_against_concurrent_transition() {
         current.phase(),
         SandboxPhase::Stopped as i32,
         "a stale bootstrap snapshot must not revive the concurrently stopped sandbox"
+    );
+}
+
+#[tokio::test]
+async fn deleting_recovery_retains_a_row_owned_by_a_pending_image_update() {
+    let driver = ControlledDriver::new();
+    let runtime = test_runtime(driver.clone()).await;
+    let mut sandbox = sandbox_record("delete-update-id", "delete-update", SandboxPhase::Stopped);
+    sandbox.spec = Some(SandboxSpec {
+        template: Some(SandboxTemplate {
+            image: "example.test/workload:old".into(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let sandbox = stored(&runtime, sandbox.object_id()).await;
+    let intent = StoredSandboxImageUpdate {
+        operation_id: "image-update-operation".into(),
+        previous_image: "example.test/workload:old".into(),
+        image: "example.test/workload:new".into(),
+        revision: 1,
+        ..Default::default()
+    };
+    let updated = runtime
+        .store
+        .begin_sandbox_image_update(
+            sandbox.object_id(),
+            sandbox_resource_version(&sandbox),
+            0,
+            &intent,
+        )
+        .await
+        .unwrap();
+    // The gateway persisted Deleting while an unrelated driver operation kept
+    // the image-update interlock: update recovery owns this row.
+    let deleting = runtime
+        .write_lifecycle_phase(
+            &updated,
+            SandboxPhase::Deleting,
+            "DeleteRequested",
+            "Delete requested",
+        )
+        .await
+        .unwrap();
+    let deleting = runtime
+        .store
+        .update_message_cas::<Sandbox, _>(deleting.object_id(), 0, |sandbox| {
+            sandbox
+                .status
+                .as_mut()
+                .unwrap()
+                .provisioning
+                .as_mut()
+                .unwrap()
+                .driver_operation_id = "unrelated-create-or-start".into();
+        })
+        .await
+        .unwrap();
+
+    runtime
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+
+    assert_eq!(stored(&runtime, deleting.object_id()).await, deleting);
+    assert_eq!(
+        driver.delete_calls(),
+        0,
+        "the recovery arm must not reclaim a row owned by image-update recovery"
+    );
+}
+
+/// A gateway that dies before its driver acknowledges a delete leaves a
+/// durable `Deleting` row. Startup recovery must re-issue the idempotent
+/// driver delete instead of leaving the row stuck forever.
+#[tokio::test]
+async fn deleting_recovery_reissues_driver_delete_and_leaves_the_row_to_the_watcher() {
+    let driver = ControlledDriver::new();
+    driver.set_delete_outcome(ControlledDeleteOutcome::Ok(true));
+    let runtime = test_runtime(driver.clone()).await;
+    let sandbox = sandbox_record("delete-id", "deleting", SandboxPhase::Deleting);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let before = stored(&runtime, sandbox.object_id()).await;
+
+    runtime
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+
+    assert_eq!(
+        driver.delete_requests(),
+        vec![("delete-id".into(), "deleting".into())]
+    );
+    assert_eq!(
+        stored(&runtime, sandbox.object_id()).await,
+        before,
+        "a driver-confirmed delete leaves record removal to the watch event"
+    );
+}
+
+/// A driver-confirmed delete leaves the durable row to the `Deleted` watch
+/// event. If the startup watch stream misses that event, the periodic
+/// reconcile sweep must still settle the row; otherwise it stays in
+/// `Deleting` forever, the original symptom for the `deleted = true` case.
+#[tokio::test]
+async fn deleting_recovery_row_is_removed_by_the_reconcile_sweep_backstop() {
+    let driver = ControlledDriver::new();
+    driver.set_delete_outcome(ControlledDeleteOutcome::Ok(true));
+    driver.set_get_outcome(ControlledGetOutcome::Missing);
+    let runtime = test_runtime(driver.clone()).await;
+    let sandbox = sandbox_record("delete-sweep-id", "delete-sweep", SandboxPhase::Deleting);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let before = stored(&runtime, sandbox.object_id()).await;
+
+    runtime
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+    assert_eq!(
+        driver.delete_calls(),
+        1,
+        "recovery re-issues the interrupted delete"
+    );
+    assert_eq!(
+        stored(&runtime, sandbox.object_id()).await,
+        before,
+        "a driver-confirmed delete leaves record removal to the watch event"
+    );
+
+    Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
+        .await
+        .unwrap();
+
+    assert!(
+        runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .is_none(),
+        "the reconcile sweep must remove a Deleting row whose compute resource is gone"
+    );
+}
+
+/// A `Deleting` row can retain `timeout_time` from an earlier timed-out start.
+/// That stale timeout belongs to the provisioning life of the row, not to its
+/// deletion, and the deadline worker only settles `Error` rows. If the sweep
+/// exempts the row, nothing ever removes it after its compute resource is
+/// already gone.
+#[tokio::test]
+async fn deleting_recovery_row_with_a_stale_timeout_is_removed_by_the_reconcile_sweep_backstop() {
+    let driver = ControlledDriver::new();
+    driver.set_delete_outcome(ControlledDeleteOutcome::Ok(true));
+    driver.set_get_outcome(ControlledGetOutcome::Missing);
+    let runtime = test_runtime(driver.clone()).await;
+    let mut sandbox = sandbox_record(
+        "delete-timeout-sweep-id",
+        "delete-timeout-sweep",
+        SandboxPhase::Deleting,
+    );
+    let mut operation = provisioning_deadline::new_record(0, 300_000);
+    operation.timeout_time = openshell_core::time::timestamp_from_millis(300_000).ok();
+    sandbox.status.as_mut().unwrap().provisioning = Some(operation);
+    runtime.store.put_message(&sandbox).await.unwrap();
+
+    runtime
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+    Box::pin(runtime.reconcile_store_with_backend(Duration::ZERO))
+        .await
+        .unwrap();
+
+    assert!(
+        runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .is_none(),
+        "a stale timeout must not keep a Deleting row alive once its resource is gone"
+    );
+}
+
+#[tokio::test]
+async fn deleting_recovery_removes_the_row_when_the_driver_reports_it_absent() {
+    let driver = ControlledDriver::new();
+    driver.set_delete_outcome(ControlledDeleteOutcome::Ok(false));
+    let runtime = test_runtime(driver.clone()).await;
+    let sandbox = sandbox_record("delete-absent-id", "delete-absent", SandboxPhase::Deleting);
+    runtime.store.put_message(&sandbox).await.unwrap();
+
+    runtime
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+
+    assert_eq!(driver.delete_calls(), 1);
+    assert!(
+        runtime
+            .store
+            .get_message::<Sandbox>(sandbox.object_id())
+            .await
+            .unwrap()
+            .is_none(),
+        "an already-absent compute resource settles the durable row"
+    );
+}
+
+#[tokio::test]
+async fn deleting_recovery_retains_the_row_when_the_driver_fails() {
+    let driver = ControlledDriver::new();
+    driver.set_delete_outcome(ControlledDeleteOutcome::Error("delete response lost"));
+    let runtime = test_runtime(driver.clone()).await;
+    let sandbox = sandbox_record("delete-error-id", "delete-error", SandboxPhase::Deleting);
+    runtime.store.put_message(&sandbox).await.unwrap();
+    let before = stored(&runtime, sandbox.object_id()).await;
+
+    runtime
+        .recover_persisted_lifecycle_transitions()
+        .await
+        .unwrap();
+
+    assert_eq!(driver.delete_calls(), 1);
+    assert_eq!(
+        stored(&runtime, sandbox.object_id()).await,
+        before,
+        "a transient driver failure is retried on the next restart"
     );
 }
 

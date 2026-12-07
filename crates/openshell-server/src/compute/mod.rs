@@ -5092,6 +5092,10 @@ impl ComputeRuntime {
                     )
                     .await;
                 }
+                SandboxPhase::Deleting => {
+                    self.recover_deleting_transition(&sandbox, &lifecycle_guard)
+                        .await;
+                }
                 SandboxPhase::Suspending => {
                     self.recover_quiesce_transition(
                         QuiesceOperation::Suspend,
@@ -5224,6 +5228,50 @@ impl ComputeRuntime {
             Err(err) => {
                 warn!(sandbox_id, operation = operation.verb(), error = %err, "Failed to persist recovered sandbox lifecycle transition");
             }
+        }
+    }
+
+    /// Re-issue the idempotent driver delete of a `Deleting` row left by a
+    /// gateway that died before its driver acknowledged the deletion.
+    ///
+    /// The recovery loop holds this sandbox's lifecycle gate, so no
+    /// concurrent request-side operation owns the deletion. A driver that
+    /// reports the compute resource already absent (`deleted = false`)
+    /// settles the row here. A driver that reclaims it (`deleted = true`)
+    /// leaves the durable row to the `Deleted` watch event and the reconcile
+    /// sweep's `prune_missing_sandbox` backstop, exactly like a live delete.
+    /// A driver failure is logged and the row retained for the next restart.
+    async fn recover_deleting_transition(
+        &self,
+        sandbox: &Sandbox,
+        lifecycle_guard: &SandboxLifecycleGuard,
+    ) {
+        let sandbox_id = sandbox.object_id();
+        let deleted = match self
+            .try_driver_delete_sandbox(sandbox_id, sandbox.object_name())
+            .await
+        {
+            Ok(response) => response.deleted,
+            Err(error) => {
+                warn!(
+                    sandbox_id,
+                    error = %error,
+                    "Failed to recover interrupted sandbox deletion"
+                );
+                return;
+            }
+        };
+        if deleted {
+            return;
+        }
+        if !self
+            .remove_deleting_sandbox_record(lifecycle_guard, sandbox_id)
+            .await
+        {
+            warn!(
+                sandbox_id,
+                "Gateway cleanup of an interrupted sandbox deletion did not complete"
+            );
         }
     }
 
@@ -7080,12 +7128,14 @@ impl ComputeRuntime {
 
     /// `DeleteSandbox` is idempotent: drivers must reclaim owned
     /// secrets/volumes/etc. even when the underlying compute resource is
-    /// already gone. Failures here are logged, not propagated — callers
-    /// already consider this sandbox gone, so a driver hiccup must not
-    /// block store cleanup.
-    async fn call_driver_delete_sandbox(&self, sandbox_id: &str, sandbox_name: &str) {
-        let result = self
-            .driver
+    /// already gone. `deleted = false` reports that the driver found no
+    /// compute resource to remove.
+    async fn try_driver_delete_sandbox(
+        &self,
+        sandbox_id: &str,
+        sandbox_name: &str,
+    ) -> Result<openshell_core::proto::compute::v1::DeleteSandboxResponse, Status> {
+        self.driver
             .call(
                 openshell_otel::rpc::DELETE_SANDBOX,
                 Some(sandbox_id),
@@ -7102,9 +7152,18 @@ impl ComputeRuntime {
                     }
                 },
             )
-            .await;
+            .await
+            .map(tonic::Response::into_inner)
+    }
 
-        if let Err(status) = result {
+    /// Best-effort variant for callers that already consider this sandbox
+    /// gone: a driver hiccup is logged, not propagated, so it cannot block
+    /// store cleanup.
+    async fn call_driver_delete_sandbox(&self, sandbox_id: &str, sandbox_name: &str) {
+        if let Err(status) = self
+            .try_driver_delete_sandbox(sandbox_id, sandbox_name)
+            .await
+        {
             warn!(
                 sandbox_id,
                 sandbox_name,
@@ -7407,7 +7466,11 @@ impl ComputeRuntime {
         }
         if phase == SandboxPhase::Completed
             || is_failed_main_process_result(&sandbox)
-            || provisioning_deadline::timed_out(&sandbox)
+            // A Deleting row may still carry timeout_time from an earlier
+            // timed-out start. That stale timeout must not exempt it from the
+            // sweep backstop: the deadline worker only settles Error rows, and
+            // the already-issued delete makes new delete requests short-circuit.
+            || (phase != SandboxPhase::Deleting && provisioning_deadline::timed_out(&sandbox))
         {
             // A terminal canonical process may legitimately have removed its
             // transient compute object. Keep the durable command result.
