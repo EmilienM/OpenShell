@@ -231,6 +231,14 @@ message DriverSandbox {
   // Workspace the sandbox belongs to. Used by drivers to construct
   // collision-safe resource names and labels in shared-namespace mode.
   string workspace = 6;
+  // Labels observed on the underlying compute resource: the labels the driver
+  // stamped itself plus any caller labels resource admission let through.
+  // This is deliberately distinct from the caller-authored
+  // `spec.template.labels` (field 4): it reports what the platform actually
+  // carries, so the gateway can match its own resources after a restart.
+  // Drivers without a label mechanism leave this empty. Request paths the
+  // gateway sends may omit it.
+  map<string, string> labels = 7;
 }
 
 // Driver-owned provisioning inputs required to create a sandbox.

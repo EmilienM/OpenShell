@@ -237,6 +237,7 @@ pub fn test_sandbox() -> DriverSandbox {
         }),
         status: None,
         workspace: String::new(),
+        labels: HashMap::default(),
     }
 }
 
@@ -351,6 +352,7 @@ pub fn runtime_config() -> DockerDriverRuntimeConfig {
         host_gateway_ip: None,
         supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp::default(),
         supervisor_gateway_name: None,
+        gateway_instance_id: None,
         ssh_socket_path: openshell_core::container_paths::SSH_SOCKET_PATH.to_string(),
         guest_tls: Some(DockerGuestTlsPaths {
             ca: PathBuf::from("/tmp/ca.crt"),
@@ -697,6 +699,77 @@ async fn live_docker_resource_admission_checks_native_volume_labels() {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires a local Docker daemon; creates and removes only isolated test volumes"]
+async fn live_startup_cleanup_keeps_foreign_gateway_volumes() {
+    let temporary = TempDir::new().unwrap();
+    let suffix = temporary.path().file_name().unwrap().to_str().unwrap();
+    let namespace = format!("reconcile-{suffix}");
+    let own_gateway = "gateway-instance-own";
+    let foreign_gateway = "gateway-instance-foreign";
+
+    let mut config = runtime_config();
+    config.sandbox_namespace = namespace.clone();
+    config.gateway_instance_id = Some(own_gateway.to_string());
+    let mut driver = test_driver_with_config(config);
+    driver.docker = Arc::new(Docker::connect_with_local_defaults().unwrap());
+
+    let volume = |gateway: &str| {
+        (
+            format!("openshell-reconcile-{gateway}-{suffix}"),
+            HashMap::from([
+                (
+                    LABEL_MANAGED_BY.to_string(),
+                    LABEL_MANAGED_BY_VALUE.to_string(),
+                ),
+                (LABEL_SANDBOX_ID.to_string(), format!("sbx-{gateway}")),
+                (LABEL_SANDBOX_NAMESPACE.to_string(), namespace.clone()),
+                (
+                    LABEL_ISOLATION_BACKEND.to_string(),
+                    LABEL_ISOLATION_BACKEND_OPEN_SHELL.to_string(),
+                ),
+                (LABEL_GATEWAY_ID.to_string(), gateway.to_string()),
+            ]),
+        )
+    };
+    let (own, own_labels) = volume(own_gateway);
+    let (foreign, foreign_labels) = volume(foreign_gateway);
+    for (name, labels) in [(&own, own_labels), (&foreign, foreign_labels)] {
+        driver
+            .docker
+            .create_volume(VolumeCreateRequest {
+                name: Some(name.clone()),
+                labels: Some(labels),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    driver
+        .reconcile_runtime_resources_at_startup()
+        .await
+        .unwrap();
+
+    assert!(
+        driver.docker.inspect_volume(&own).await.is_err(),
+        "the gateway's own unrecorded volume should be reclaimed"
+    );
+    assert!(
+        driver.docker.inspect_volume(&foreign).await.is_ok(),
+        "a foreign gateway's volume must survive startup cleanup"
+    );
+
+    driver
+        .docker
+        .remove_volume(
+            &foreign,
+            None::<bollard::query_parameters::RemoveVolumeOptions>,
+        )
+        .await
+        .unwrap();
+}
+
 type TestDriverClient =
     openshell_core::proto::compute::v1::compute_driver_client::ComputeDriverClient<
         tonic::transport::Channel,
@@ -826,6 +899,7 @@ async fn control_failure_overrides_running_container_readiness() {
     let mut sandbox = pending_sandbox_snapshot(
         &test_sandbox(),
         "default",
+        HashMap::default(),
         DriverCondition {
             r#type: "Ready".to_string(),
             status: "True".to_string(),
@@ -863,6 +937,7 @@ async fn control_failure_does_not_hide_a_terminal_container_exit() {
     let mut sandbox = pending_sandbox_snapshot(
         &test_sandbox(),
         "default",
+        HashMap::default(),
         DriverCondition {
             r#type: "Ready".to_string(),
             status: "False".to_string(),
@@ -2657,6 +2732,313 @@ fn managed_container_label_filters_include_gateway_namespace() {
 }
 
 #[test]
+fn managed_labels_carry_the_gateway_instance() {
+    let mut config = runtime_config();
+    config.gateway_instance_id = Some("gateway-instance-1".to_string());
+
+    let auxiliary = docker_auxiliary_container_labels(
+        &test_sandbox(),
+        &config,
+        LABEL_ISOLATION_ROLE_SUPERVISOR,
+    );
+    assert_eq!(
+        auxiliary.get(LABEL_GATEWAY_ID).map(String::as_str),
+        Some("gateway-instance-1")
+    );
+
+    config.gateway_instance_id = None;
+    let unlabelled = docker_auxiliary_container_labels(
+        &test_sandbox(),
+        &config,
+        LABEL_ISOLATION_ROLE_SUPERVISOR,
+    );
+    assert!(!unlabelled.contains_key(LABEL_GATEWAY_ID));
+}
+
+#[test]
+fn workload_container_labels_carry_the_gateway_instance() {
+    let mut config = runtime_config();
+    config.gateway_instance_id = Some("gateway-instance-1".to_string());
+    let metadata = DockerImageMetadata {
+        id: "sha256:immutable".to_string(),
+        user: "1234:1235".to_string(),
+        working_dir: "/workspace/project".to_string(),
+        volumes: Vec::new(),
+    };
+
+    let body = build_container_create_body_for_image(
+        &test_sandbox(),
+        &config,
+        &DockerSandboxDriverConfig::default(),
+        None,
+        &metadata,
+        &test_workload_identity(),
+    )
+    .unwrap();
+    assert_eq!(
+        body.labels
+            .as_ref()
+            .and_then(|labels| labels.get(LABEL_GATEWAY_ID))
+            .map(String::as_str),
+        Some("gateway-instance-1")
+    );
+
+    config.gateway_instance_id = None;
+    let body = build_container_create_body_for_image(
+        &test_sandbox(),
+        &config,
+        &DockerSandboxDriverConfig::default(),
+        None,
+        &metadata,
+        &test_workload_identity(),
+    )
+    .unwrap();
+    assert!(!body.labels.unwrap().contains_key(LABEL_GATEWAY_ID));
+}
+
+#[test]
+fn runtime_volume_create_labels_carry_the_gateway_instance() {
+    let mut config = runtime_config();
+    config.gateway_instance_id = Some("gateway-instance-1".to_string());
+
+    let create = docker_runtime_volume_create_labels(&test_sandbox(), &config);
+    assert_eq!(
+        create.get(LABEL_GATEWAY_ID).map(String::as_str),
+        Some("gateway-instance-1")
+    );
+    assert_eq!(
+        create.get(LABEL_SANDBOX_ID).map(String::as_str),
+        Some("sbx-123")
+    );
+
+    // The gateway identity is stamped on creation only; the ownership labels
+    // used to validate an existing volume must not require it.
+    let ownership = docker_runtime_volume_labels(&test_sandbox(), &config);
+    assert!(!ownership.contains_key(LABEL_GATEWAY_ID));
+
+    config.gateway_instance_id = None;
+    let unlabelled = docker_runtime_volume_create_labels(&test_sandbox(), &config);
+    assert!(!unlabelled.contains_key(LABEL_GATEWAY_ID));
+    assert_eq!(
+        unlabelled.get(LABEL_SANDBOX_ID).map(String::as_str),
+        Some("sbx-123")
+    );
+}
+
+#[test]
+fn control_process_labels_carry_the_gateway_instance() {
+    let mut config = runtime_config();
+    config.gateway_instance_id = Some("gateway-instance-1".to_string());
+
+    let labels = docker_control_process_labels(&test_sandbox(), &config);
+    assert_eq!(
+        labels.get(LABEL_GATEWAY_ID).map(String::as_str),
+        Some("gateway-instance-1")
+    );
+    assert_eq!(
+        labels.get(LABEL_ISOLATION_ROLE).map(String::as_str),
+        Some(LABEL_ISOLATION_ROLE_SUPERVISOR)
+    );
+    assert_eq!(
+        labels.get(LABEL_SANDBOX_ID).map(String::as_str),
+        Some("sbx-123")
+    );
+
+    config.gateway_instance_id = None;
+    let unlabelled = docker_control_process_labels(&test_sandbox(), &config);
+    assert!(!unlabelled.contains_key(LABEL_GATEWAY_ID));
+}
+
+/// A minimal Docker HTTP API that records each request line and answers every
+/// call with an empty list, so startup reconciliation can be exercised without
+/// a daemon.
+struct FakeDockerApi {
+    address: SocketAddr,
+    requests: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+async fn fake_docker_api() -> FakeDockerApi {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind the fake Docker API");
+    let address = listener.local_addr().expect("fake Docker API address");
+    let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let recorded_requests = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let requests = recorded_requests.clone();
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+                let mut request = Vec::new();
+                let mut buffer = [0_u8; 1024];
+                loop {
+                    match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => {
+                            request.extend_from_slice(&buffer[..read]);
+                            if request.windows(4).any(|window| window == b"\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let request_line = String::from_utf8_lossy(&request)
+                    .lines()
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                requests
+                    .lock()
+                    .expect("fake Docker request log lock poisoned")
+                    .push(request_line.clone());
+                let body = if request_line.contains("/volumes") {
+                    r#"{"Volumes":[],"Warnings":null}"#
+                } else {
+                    "[]"
+                };
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    FakeDockerApi { address, requests }
+}
+
+fn driver_with_fake_docker(
+    config: DockerDriverRuntimeConfig,
+    api: &FakeDockerApi,
+) -> DockerComputeDriver {
+    let mut driver = test_driver_with_config(config);
+    driver.docker = Arc::new(
+        Docker::connect_with_http(
+            &format!("http://{}", api.address),
+            1,
+            bollard::API_DEFAULT_VERSION,
+        )
+        .expect("construct a client for the fake Docker API"),
+    );
+    driver
+}
+
+#[tokio::test]
+async fn startup_reconcile_scopes_auxiliary_and_volume_queries_to_this_gateway_instance() {
+    let api = fake_docker_api().await;
+    let mut config = runtime_config();
+    config.gateway_instance_id = Some("gateway-instance-1".to_string());
+    let driver = driver_with_fake_docker(config, &api);
+
+    driver
+        .reconcile_runtime_resources_at_startup()
+        .await
+        .expect("startup reconcile against the fake Docker API");
+
+    let requests = api
+        .requests
+        .lock()
+        .expect("fake Docker request log lock poisoned")
+        .clone();
+    let container_requests = requests
+        .iter()
+        .filter(|request| request.contains("/containers/json"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        container_requests.len(),
+        2,
+        "startup reconcile lists sandbox and auxiliary containers: {requests:?}"
+    );
+    assert_eq!(
+        container_requests
+            .iter()
+            .filter(|request| request.contains("gateway-instance-1"))
+            .count(),
+        1,
+        "the auxiliary-container query must carry this gateway's label filter: {requests:?}"
+    );
+    let volume_requests = requests
+        .iter()
+        .filter(|request| request.contains("/volumes"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        volume_requests.len(),
+        1,
+        "startup reconcile lists channel volumes: {requests:?}"
+    );
+    assert!(
+        volume_requests[0].contains("gateway-instance-1"),
+        "the volume query must carry this gateway's label filter: {requests:?}"
+    );
+}
+
+#[tokio::test]
+async fn startup_reconcile_without_a_gateway_instance_keeps_namespace_wide_cleanup() {
+    let api = fake_docker_api().await;
+    let driver = driver_with_fake_docker(runtime_config(), &api);
+
+    driver
+        .reconcile_runtime_resources_at_startup()
+        .await
+        .expect("startup reconcile against the fake Docker API");
+
+    let requests = api
+        .requests
+        .lock()
+        .expect("fake Docker request log lock poisoned")
+        .clone();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.contains("gateway-id")),
+        "an unset gateway instance must not add an ownership filter: {requests:?}"
+    );
+}
+
+#[test]
+fn startup_cleanup_is_scoped_to_this_gateway_instance() {
+    let mut config = runtime_config();
+    config.gateway_instance_id = Some("gateway-instance-1".to_string());
+    assert_eq!(
+        gateway_instance_label_filter(&config).as_deref(),
+        Some("openshell.ai/gateway-id=gateway-instance-1")
+    );
+
+    config.gateway_instance_id = None;
+    assert!(gateway_instance_label_filter(&config).is_none());
+}
+
+#[test]
+fn sandbox_snapshots_carry_observed_labels() {
+    let summary = ContainerSummary {
+        id: Some("cid".to_string()),
+        names: Some(vec!["/openshell-demo".to_string()]),
+        labels: Some(HashMap::from([
+            (LABEL_SANDBOX_ID.to_string(), "sbx-1".to_string()),
+            (LABEL_SANDBOX_NAME.to_string(), "demo".to_string()),
+            (LABEL_SANDBOX_NAMESPACE.to_string(), "default".to_string()),
+            (
+                LABEL_GATEWAY_ID.to_string(),
+                "gateway-instance-1".to_string(),
+            ),
+        ])),
+        state: Some(ContainerSummaryStateEnum::RUNNING),
+        ..Default::default()
+    };
+
+    let sandbox = sandbox_from_container_summary(&summary).expect("snapshot");
+    assert_eq!(
+        sandbox.labels.get(LABEL_GATEWAY_ID).map(String::as_str),
+        Some("gateway-instance-1")
+    );
+}
+
+#[test]
 fn persistent_workspace_config_defaults_off_and_round_trips() {
     let default: DockerComputeConfig = toml::from_str("").unwrap();
     assert!(!default.persist_workspace);
@@ -3702,7 +4084,8 @@ fn docker_host_gateway_parser_prefers_one_ipv4_and_rejects_invalid_mappings() {
 
 #[test]
 fn docker_host_gateway_resolver_uses_the_trusted_image_without_network_or_privileges() {
-    let body = docker_host_gateway_resolver_body("sha256:trusted", "resolver-test");
+    let body =
+        docker_host_gateway_resolver_body("sha256:trusted", "resolver-test", Some("instance-1"));
     assert_eq!(body.image.as_deref(), Some("sha256:trusted"));
     assert_eq!(body.user.as_deref(), Some("65534:65534"));
     assert_eq!(
@@ -3719,6 +4102,11 @@ fn docker_host_gateway_resolver_uses_the_trusted_image_without_network_or_privil
         labels.get(LABEL_ISOLATION_ROLE).map(String::as_str),
         Some(LABEL_ISOLATION_ROLE_STAGING)
     );
+    assert_eq!(
+        labels.get(LABEL_GATEWAY_ID).map(String::as_str),
+        Some("instance-1"),
+        "the resolver must carry the gateway identity so startup cleanup reclaims it"
+    );
     let host = body.host_config.unwrap();
     assert_eq!(host.network_mode.as_deref(), Some("none"));
     assert_eq!(
@@ -3731,6 +4119,16 @@ fn docker_host_gateway_resolver_uses_the_trusted_image_without_network_or_privil
     assert_eq!(host.readonly_rootfs, Some(true));
     assert!(host.binds.is_none());
     assert!(host.mounts.is_none());
+}
+
+#[test]
+fn docker_host_gateway_resolver_without_a_gateway_identity_stays_unlabeled() {
+    let body = docker_host_gateway_resolver_body("sha256:trusted", "resolver-test", None);
+    let labels = body.labels.unwrap();
+    assert!(
+        !labels.contains_key(LABEL_GATEWAY_ID),
+        "an unset gateway identity must not add a label"
+    );
 }
 
 #[tokio::test]
@@ -3747,7 +4145,7 @@ async fn live_docker_host_gateway_resolver_reads_daemon_mapping_and_cleans_up() 
         temporary.path().file_name().unwrap().to_str().unwrap()
     );
     let image_id = docker.inspect_image(&supervisor).await.unwrap().id.unwrap();
-    let ip = resolve_docker_host_gateway(&docker, &image_id, &namespace)
+    let ip = resolve_docker_host_gateway(&docker, &image_id, &namespace, None)
         .await
         .unwrap();
     eprintln!("Docker daemon host-gateway resolved to {ip}");
@@ -3776,7 +4174,7 @@ async fn live_docker_host_gateway_resolver_reads_daemon_mapping_and_cleans_up() 
     assert_clean().await;
     let failure_image_id = docker.inspect_image(&sandbox).await.unwrap().id.unwrap();
     assert!(
-        resolve_docker_host_gateway(&docker, &failure_image_id, &namespace)
+        resolve_docker_host_gateway(&docker, &failure_image_id, &namespace, None)
             .await
             .is_err()
     );
@@ -4096,8 +4494,13 @@ fn docker_pull_progress_event_adds_layer_detail_metadata() {
 fn pending_sandbox_snapshot_uses_docker_namespace_and_starting_condition() {
     let sandbox = test_sandbox();
 
-    let snapshot =
-        pending_sandbox_snapshot(&sandbox, "docker-dev", provisioning_condition(), false);
+    let snapshot = pending_sandbox_snapshot(
+        &sandbox,
+        "docker-dev",
+        sandbox.labels.clone(),
+        provisioning_condition(),
+        false,
+    );
 
     assert_eq!(snapshot.id, "sbx-123");
     assert_eq!(snapshot.name, "demo");
@@ -4222,6 +4625,7 @@ fn container_name_preserves_id_suffix_for_long_names() {
         spec: None,
         status: None,
         workspace: "default".to_string(),
+        labels: HashMap::default(),
     };
     let second = DriverSandbox {
         id: "sbx-second-0987654321".to_string(),
@@ -4255,6 +4659,7 @@ fn container_name_empty_sandbox_name_uses_workspace_and_id() {
         spec: None,
         status: None,
         workspace: "default".to_string(),
+        labels: HashMap::default(),
     };
     assert_eq!(
         container_name_for_sandbox(&sandbox),
@@ -4489,6 +4894,7 @@ fn exited_sandbox_with_ready_reason(reason: &str) -> DriverSandbox {
             ..Default::default()
         }),
         workspace: String::new(),
+        labels: HashMap::default(),
     }
 }
 

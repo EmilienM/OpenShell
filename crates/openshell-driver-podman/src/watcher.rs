@@ -459,6 +459,7 @@ fn build_driver_sandbox(
             ..Default::default()
         }),
         workspace,
+        labels: HashMap::default(),
     }
 }
 
@@ -480,7 +481,7 @@ pub fn driver_sandbox_from_inspect(inspect: &ContainerInspect) -> Option<DriverS
     let condition = condition_from_state(&inspect.state);
     let deleting = inspect.state.status == "removing";
 
-    Some(build_driver_sandbox(
+    let mut sandbox = build_driver_sandbox(
         sandbox_id,
         sandbox_name,
         workspace,
@@ -488,7 +489,15 @@ pub fn driver_sandbox_from_inspect(inspect: &ContainerInspect) -> Option<DriverS
         short_id(&inspect.id),
         condition,
         deleting,
-    ))
+    );
+    // Observed labels, not the caller's template labels.
+    sandbox.labels = inspect
+        .config
+        .labels
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Some(sandbox)
 }
 
 /// Build a `DriverSandbox` from a container list entry (no inspect needed).
@@ -514,7 +523,7 @@ pub fn driver_sandbox_from_list_entry(entry: &ContainerListEntry) -> Option<Driv
         _ => ("Unknown", "Unknown", String::new()),
     };
 
-    Some(build_driver_sandbox(
+    let mut sandbox = build_driver_sandbox(
         sandbox_id,
         sandbox_name,
         workspace,
@@ -528,7 +537,14 @@ pub fn driver_sandbox_from_list_entry(entry: &ContainerListEntry) -> Option<Driv
             transition_time: None,
         },
         entry.state == "removing",
-    ))
+    );
+    // Observed labels, not the caller's template labels.
+    sandbox.labels = entry
+        .labels
+        .iter()
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    Some(sandbox)
 }
 
 /// Derive a `DriverCondition` from Podman container state.
@@ -972,6 +988,10 @@ mod tests {
         labels.insert(LABEL_SANDBOX_ID.to_string(), "test-id".to_string());
         labels.insert(LABEL_SANDBOX_NAME.to_string(), "test-name".to_string());
         labels.insert(LABEL_SANDBOX_WORKSPACE.to_string(), "default".to_string());
+        labels.insert(
+            crate::container::LABEL_GATEWAY_ID.to_string(),
+            "gateway-instance-1".to_string(),
+        );
 
         let entry = ContainerListEntry {
             id: "abc123def456789".to_string(),
@@ -990,6 +1010,62 @@ mod tests {
         assert_eq!(cond.status, "True");
         assert_eq!(cond.reason, "ContainerRunning");
         assert!(!status.deleting);
+        assert_eq!(
+            sandbox
+                .labels
+                .get(crate::container::LABEL_GATEWAY_ID)
+                .map(String::as_str),
+            Some("gateway-instance-1")
+        );
+    }
+
+    #[test]
+    fn inspect_snapshot_carries_observed_gateway_labels() {
+        // Running-container snapshots (initial sync and watch events) are
+        // built from inspect results, so they must report the labels Podman
+        // observed. The gateway uses the identity label to decide which
+        // resources it owns during orphan reclamation.
+        let labels = HashMap::from([
+            (LABEL_SANDBOX_ID.to_string(), "test-id".to_string()),
+            (LABEL_SANDBOX_NAME.to_string(), "test-name".to_string()),
+            (LABEL_SANDBOX_WORKSPACE.to_string(), "default".to_string()),
+            (
+                crate::container::LABEL_GATEWAY_ID.to_string(),
+                "gateway-instance-1".to_string(),
+            ),
+        ]);
+        let inspect = ContainerInspect {
+            mounts: None,
+            id: "abc123def456789".to_string(),
+            name: "/openshell-sandbox-test-name".to_string(),
+            state: ContainerState {
+                status: "running".to_string(),
+                running: true,
+                exit_code: 0,
+                oom_killed: false,
+                health: None,
+                started_at: None,
+                finished_at: None,
+                supervisor_exit_code: None,
+                startup_diagnostic: None,
+            },
+            network_settings: crate::client::NetworkSettings::default(),
+            config: crate::client::ContainerConfig {
+                labels: labels.clone(),
+                ..Default::default()
+            },
+        };
+
+        let sandbox = driver_sandbox_from_inspect(&inspect).expect("should produce a sandbox");
+
+        assert_eq!(sandbox.labels, labels);
+        assert_eq!(
+            sandbox
+                .labels
+                .get(crate::container::LABEL_GATEWAY_ID)
+                .map(String::as_str),
+            Some("gateway-instance-1")
+        );
     }
 
     #[test]
@@ -1019,6 +1095,7 @@ mod tests {
                 ..Default::default()
             }),
             workspace: String::new(),
+            labels: HashMap::default(),
         };
 
         let event = WatchSandboxesEvent {

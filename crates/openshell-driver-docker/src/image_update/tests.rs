@@ -42,6 +42,7 @@ impl Fixture {
             LABEL_ISOLATION_BACKEND.into(),
             LABEL_ISOLATION_BACKEND_OPEN_SHELL.into(),
         );
+        labels.insert(LABEL_GATEWAY_ID.into(), "gateway-instance-fixture".into());
         source.id = Some("container-A".into());
         source.name = Some(format!("/openshell-fixture-{unique}"));
         source.image = Some("sha256:immutable".into());
@@ -774,6 +775,14 @@ async fn pending_update_survives_driver_restart_and_blocks_start_by_id_or_name()
     let snapshots = pending_snapshots(&fixture.config).unwrap();
     assert_eq!(snapshots.len(), 1);
     assert_eq!(snapshots[0].id, fixture.p().sandbox_id);
+    assert_eq!(
+        snapshots[0]
+            .labels
+            .get(LABEL_GATEWAY_ID)
+            .map(String::as_str),
+        Some("gateway-instance-fixture"),
+        "a pending image-update snapshot must carry the container's observed ownership labels"
+    );
     assert_eq!(
         snapshots[0].status.as_ref().unwrap().conditions[0].reason,
         openshell_core::driver_utils::CONDITION_STOPPED

@@ -24,6 +24,7 @@ mod config_update_operation;
 mod credential_store;
 mod credentials;
 mod defaults;
+mod gateway_instance_id;
 mod gateway_listener;
 mod gateway_members;
 mod gateway_metrics;
@@ -940,6 +941,9 @@ pub(crate) async fn run_server(
     let sandbox_index = SandboxIndex::new();
     let sandbox_watch_bus = SandboxWatchBus::new();
     let supervisor_sessions = Arc::new(supervisor_session::SupervisorSessionRegistry::new());
+    // Resolved exactly once: every driver and cleanup path reads this same
+    // identity, and the state-dir read-or-create never runs again.
+    let gateway_instance_id = gateway_instance_id::GatewayInstanceId::resolve(&config.name);
     let driver_startup = compute::driver_config::DriverStartupContext {
         file: config_file.as_ref(),
         guest_tls: guest_tls.as_ref(),
@@ -954,6 +958,7 @@ pub(crate) async fn run_server(
         &compute_driver,
         &config,
         driver_startup,
+        gateway_instance_id.as_str(),
         store.clone(),
         sandbox_index.clone(),
         sandbox_watch_bus.clone(),
@@ -2351,6 +2356,7 @@ impl ComputeDriverRegistry {
 pub struct ComputeDriverConfigContext<'a> {
     driver_name: &'a str,
     gateway_name: &'a str,
+    gateway_instance_id: &'a str,
     gateway_bind_address: SocketAddr,
     gateway_log_level: &'a str,
     driver_startup: compute::driver_config::DriverStartupContext<'a>,
@@ -2373,6 +2379,14 @@ impl ComputeDriverConfigContext<'_> {
     #[must_use]
     pub fn gateway_name(&self) -> &str {
         self.gateway_name
+    }
+
+    /// The gateway deployment's stable identity, which a launched driver
+    /// stamps on the resources it creates. Empty during configuration
+    /// preflight, which runs before the identity is minted.
+    #[must_use]
+    pub fn gateway_instance_id(&self) -> &str {
+        self.gateway_instance_id
     }
 
     #[must_use]
@@ -2522,6 +2536,13 @@ impl ComputeDriverBuildContext<'_> {
         self.config.gateway_name()
     }
 
+    /// The gateway deployment's stable identity. See
+    /// [`ComputeDriverConfigContext::gateway_instance_id`].
+    #[must_use]
+    pub fn gateway_instance_id(&self) -> &str {
+        self.config.gateway_instance_id()
+    }
+
     #[must_use]
     pub fn gateway_bind_address(&self) -> SocketAddr {
         self.config.gateway_bind_address()
@@ -2586,6 +2607,7 @@ async fn build_compute_runtime(
     selection: &ComputeDriverSelection,
     config: &Config,
     driver_startup: compute::driver_config::DriverStartupContext<'_>,
+    gateway_instance_id: &str,
     store: Arc<Store>,
     sandbox_index: SandboxIndex,
     sandbox_watch_bus: SandboxWatchBus,
@@ -2627,6 +2649,7 @@ async fn build_compute_runtime(
             .admission_policy(ComputeDriverConfigContext {
                 driver_name: &registration.name,
                 gateway_name: &config.name,
+                gateway_instance_id,
                 gateway_bind_address: config.bind_address,
                 gateway_log_level: &config.log_level,
                 driver_startup,
@@ -2653,6 +2676,7 @@ async fn build_compute_runtime(
                 config: ComputeDriverConfigContext {
                     driver_name: &registration.name,
                     gateway_name: &config.name,
+                    gateway_instance_id,
                     gateway_bind_address: config.bind_address,
                     gateway_log_level: &config.log_level,
                     driver_startup,
@@ -2819,6 +2843,8 @@ fn validate_compute_driver_config(
                 .validate_config(ComputeDriverConfigContext {
                     driver_name: &registration.name,
                     gateway_name,
+                    // Preflight runs before an instance identity is minted.
+                    gateway_instance_id: "",
                     gateway_bind_address,
                     gateway_log_level,
                     driver_startup,
@@ -2857,6 +2883,8 @@ fn validate_supervisor_pool_consumer(
                 .uses_shared_supervision(ComputeDriverConfigContext {
                     driver_name: &registration.name,
                     gateway_name,
+                    // Preflight runs before an instance identity is minted.
+                    gateway_instance_id: "",
                     gateway_bind_address,
                     gateway_log_level,
                     driver_startup,
@@ -3347,6 +3375,7 @@ mod tests {
                 config: super::ComputeDriverConfigContext {
                     driver_name: "kubernetes",
                     gateway_name: "test",
+                    gateway_instance_id: "test-instance",
                     gateway_bind_address: "127.0.0.1:8080".parse().unwrap(),
                     gateway_log_level: "info",
                     driver_startup: crate::compute::driver_config::DriverStartupContext {
@@ -3397,6 +3426,7 @@ mod tests {
         let context = super::ComputeDriverConfigContext {
             driver_name: "custom",
             gateway_name: "test",
+            gateway_instance_id: "test-instance",
             gateway_bind_address: "127.0.0.1:8080".parse().unwrap(),
             gateway_log_level: "info",
             driver_startup: crate::compute::driver_config::DriverStartupContext {

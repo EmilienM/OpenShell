@@ -2856,6 +2856,7 @@ mod tests {
             spec: Some(DriverSandboxSpec::default()),
             status: None,
             workspace: String::new(),
+            labels: HashMap::default(),
         };
         let generation =
             openshell_core::sandbox_generation::SandboxGenerationId::parse("generation-1")
@@ -3947,6 +3948,7 @@ mod tests {
             }),
             status: None,
             workspace: String::new(),
+            labels: HashMap::default(),
         }
     }
 
@@ -4396,6 +4398,7 @@ mod tests {
                 ..Default::default()
             }),
             status: None,
+            labels: HashMap::default(),
         }
     }
 

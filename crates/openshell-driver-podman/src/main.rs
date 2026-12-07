@@ -248,6 +248,7 @@ async fn main() -> Result<()> {
             grpc_endpoint: args.grpc_endpoint.unwrap_or_default(),
             supervisor_otlp,
             supervisor_gateway_name: args.gateway_name.clone(),
+            gateway_instance_id: None,
             gateway_port: args.gateway_port,
             host_gateway_ip: args
                 .host_gateway_ip

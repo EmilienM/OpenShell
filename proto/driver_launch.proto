@@ -74,6 +74,12 @@ message GatewayContext {
   // The gateway's listener, `ip:port`. Drivers that choose how sandboxes reach
   // the gateway from its bind address, such as Docker, use it.
   string bind_address = 4;
+  // Stable identity of the gateway deployment, minted once per state directory
+  // and reused across restarts. Drivers stamp it on the resources they create
+  // so a restarted gateway can distinguish its own leftovers from another
+  // gateway's live resources sharing the same compute platform. Empty when the
+  // gateway has no instance identity.
+  string gateway_instance_id = 5;
 }
 
 message NetworkTrust {

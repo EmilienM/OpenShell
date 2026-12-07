@@ -902,6 +902,10 @@ fn snapshot(intent: &Intent) -> DriverSandbox {
             ..Default::default()
         },
         &intent.namespace,
+        // The recorded body captures the original container's observed labels,
+        // including the gateway ownership label. Dropping them here would hide
+        // the pending sandbox from a fresh-database gateway's orphan sweep.
+        intent.body.labels.clone().unwrap_or_default(),
         DriverCondition {
             r#type: "Ready".into(),
             status: "False".into(),

@@ -593,6 +593,7 @@ fn configure_carries_the_gateway_metadata_the_argv_used_to() {
         gateway_bind_address: "127.0.0.1:8080".parse().unwrap(),
         guest_tls_ca: Some(Path::new("/etc/openshell/ca.pem")),
         gateway_name: "gw",
+        gateway_instance_id: "0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8",
         network_trust: Some(&bundle),
         otlp: Some(&otlp),
         admission: Some(&admission),
@@ -609,6 +610,10 @@ fn configure_carries_the_gateway_metadata_the_argv_used_to() {
     assert_eq!(gateway.bind_address, "127.0.0.1:8080");
     assert_eq!(gateway.tls_ca_path, "/etc/openshell/ca.pem");
     assert_eq!(gateway.gateway_name, "gw");
+    assert_eq!(
+        gateway.gateway_instance_id,
+        "0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8"
+    );
     let trust = request.network_trust.unwrap();
     assert_eq!(
         trust.artifact_path,
@@ -640,6 +645,7 @@ fn configure_omits_what_the_gateway_does_not_have() {
         gateway_bind_address: "127.0.0.1:8080".parse().unwrap(),
         guest_tls_ca: None,
         gateway_name: "gw",
+        gateway_instance_id: "",
         network_trust: None,
         otlp: None,
         admission: None,
@@ -728,6 +734,7 @@ fn the_configure_call_carries_the_gateways_budget() {
         "127.0.0.1:8080".parse().unwrap(),
         None,
         "gw",
+        "",
         None,
         None,
         None,

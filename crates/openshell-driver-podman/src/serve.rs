@@ -199,6 +199,9 @@ fn driver_config(
     settings
         .supervisor_gateway_name
         .clone_from(&gateway.gateway_name);
+    settings
+        .gateway_instance_id
+        .clone_from(&gateway.gateway_instance_id);
     Ok(settings)
 }
 
@@ -214,6 +217,7 @@ mod tests {
             tls_ca_path: ca.map(PathBuf::from),
             gateway_name: Some("gw".to_string()),
             bind_address: None,
+            gateway_instance_id: Some("0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8".to_string()),
         }
     }
 
@@ -240,6 +244,10 @@ mod tests {
         .unwrap();
         assert_eq!(built.gateway_port, 9000);
         assert_eq!(built.supervisor_gateway_name.as_deref(), Some("gw"));
+        assert_eq!(
+            built.gateway_instance_id.as_deref(),
+            Some("0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8")
+        );
         assert_eq!(built.guest_tls_ca, Some("/gateway-ca.pem".into()));
 
         let plain = build(PodmanComputeConfig::default(), &gateway(None, None), None).unwrap();

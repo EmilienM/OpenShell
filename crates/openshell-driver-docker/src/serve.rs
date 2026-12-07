@@ -206,6 +206,9 @@ fn driver_config(
     settings
         .supervisor_gateway_name
         .clone_from(&gateway.gateway_name);
+    settings
+        .gateway_instance_id
+        .clone_from(&gateway.gateway_instance_id);
     Ok((settings, bind_address))
 }
 
@@ -222,6 +225,7 @@ mod tests {
             tls_ca_path: ca.map(PathBuf::from),
             gateway_name: Some("gw".to_string()),
             bind_address: bind.map(|address| address.parse().unwrap()),
+            gateway_instance_id: Some("0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8".to_string()),
         }
     }
 
@@ -256,6 +260,10 @@ mod tests {
         assert_eq!(bind, "127.0.0.1:8080".parse().unwrap());
         assert_eq!(config.guest_tls_ca, Some("/ca.pem".into()));
         assert_eq!(config.supervisor_gateway_name.as_deref(), Some("gw"));
+        assert_eq!(
+            config.gateway_instance_id.as_deref(),
+            Some("0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8")
+        );
         assert!(config.allow_driver_config);
     }
 

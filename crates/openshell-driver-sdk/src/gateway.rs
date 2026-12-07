@@ -18,6 +18,9 @@ pub struct GatewayContext {
     /// The gateway's listener, which a driver may use to choose how sandboxes
     /// reach it.
     pub bind_address: Option<SocketAddr>,
+    /// The gateway deployment's stable identity, which a driver stamps on the
+    /// resources it creates. Absent from an older gateway.
+    pub gateway_instance_id: Option<String>,
 }
 
 impl TryFrom<&proto::GatewayContext> for GatewayContext {
@@ -38,11 +41,21 @@ impl TryFrom<&proto::GatewayContext> for GatewayContext {
                 })
             })
             .transpose()?;
+        let gateway_instance_id = non_empty(&context.gateway_instance_id);
+        if let Some(id) = gateway_instance_id
+            .as_deref()
+            .filter(|id| !openshell_core::resource_admission::valid_label_value(id))
+        {
+            return Err(Status::invalid_argument(format!(
+                "gateway_instance_id {id:?} is not a valid label value"
+            )));
+        }
         Ok(Self {
             gateway_port,
             tls_ca_path: non_empty(&context.tls_ca_path).map(PathBuf::from),
             gateway_name: non_empty(&context.gateway_name),
             bind_address,
+            gateway_instance_id,
         })
     }
 }
@@ -66,6 +79,7 @@ mod tests {
             tls_ca_path: "/etc/ca.pem".to_string(),
             gateway_name: "gw".to_string(),
             bind_address: "127.0.0.1:8080".to_string(),
+            gateway_instance_id: "0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8".to_string(),
         })
         .unwrap();
         assert_eq!(context.gateway_port, Some(8080));
@@ -75,6 +89,26 @@ mod tests {
             context.bind_address,
             Some("127.0.0.1:8080".parse().unwrap())
         );
+        assert_eq!(
+            context.gateway_instance_id.as_deref(),
+            Some("0d4b0f01-6a2a-4d9f-a2b7-2b7ad0f6d9a8")
+        );
+    }
+
+    #[test]
+    fn an_empty_gateway_instance_id_is_unset() {
+        let context = GatewayContext::try_from(&proto::GatewayContext::default()).unwrap();
+        assert_eq!(context.gateway_instance_id, None);
+    }
+
+    #[test]
+    fn an_invalid_gateway_instance_id_is_rejected() {
+        let status = GatewayContext::try_from(&proto::GatewayContext {
+            gateway_instance_id: "not a label value".to_string(),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(status.code(), tonic::Code::InvalidArgument);
     }
 
     #[test]

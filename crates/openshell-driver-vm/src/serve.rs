@@ -306,6 +306,7 @@ mod tests {
             tls_ca_path: Some("/gateway-ca.pem".into()),
             gateway_name: Some("gw".to_string()),
             bind_address: None,
+            gateway_instance_id: None,
         };
         let built = config("grpc_endpoint = \"https://host.test:9\"", &gateway, None).unwrap();
         assert_eq!(built.grpc_endpoint, "https://host.test:9");

@@ -757,6 +757,8 @@ pub struct ConfigureInputs<'a> {
     /// The gateway CA guests trust; unset when the gateway serves plaintext.
     pub guest_tls_ca: Option<&'a Path>,
     pub gateway_name: &'a str,
+    /// The gateway deployment's stable identity; empty when it has none.
+    pub gateway_instance_id: &'a str,
     pub network_trust: Option<&'a openshell_core::NetworkSupervisorTrustBundle>,
     pub otlp: Option<&'a openshell_server::config_file::OtlpConfig>,
     /// The operator's admission policy, which the gateway owns.
@@ -774,6 +776,7 @@ impl<'a> ConfigureInputs<'a> {
         gateway_bind_address: std::net::SocketAddr,
         guest_tls_ca: Option<&'a Path>,
         gateway_name: &'a str,
+        gateway_instance_id: &'a str,
         network_trust: Option<&'a openshell_core::NetworkSupervisorTrustBundle>,
         otlp: Option<&'a openshell_server::config_file::OtlpConfig>,
         admission: Option<&'a openshell_core::resource_admission::DriverAdmissionConfig>,
@@ -782,6 +785,7 @@ impl<'a> ConfigureInputs<'a> {
             gateway_bind_address,
             guest_tls_ca,
             gateway_name,
+            gateway_instance_id,
             network_trust,
             otlp,
             admission,
@@ -855,6 +859,7 @@ impl<'a> ConfigureInputs<'a> {
                 bind_address: self.gateway_bind_address.to_string(),
                 tls_ca_path: path(self.guest_tls_ca),
                 gateway_name: self.gateway_name.to_string(),
+                gateway_instance_id: self.gateway_instance_id.to_string(),
             }),
             network_trust: self.network_trust.map(|bundle| proto::NetworkTrust {
                 artifact_path: bundle.artifact_path().display().to_string(),

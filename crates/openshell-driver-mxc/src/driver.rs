@@ -1239,6 +1239,7 @@ fn make_sandbox_with_condition(
             deleting,
             ..Default::default()
         }),
+        labels: HashMap::default(),
     }
 }
 
@@ -1310,6 +1311,7 @@ mod lifecycle_tests {
                 ..Default::default()
             }),
             status: None,
+            labels: HashMap::default(),
         }
     }
     fn fs_policy(read_write: &[&str]) -> SandboxPolicy {

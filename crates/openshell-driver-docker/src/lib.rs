@@ -30,11 +30,11 @@ use openshell_core::config::DEFAULT_STOP_TIMEOUT_SECS;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
     CONDITION_EXITED, CONDITION_RUNTIME_RESTART, CONDITION_WORKSPACE_VALIDATION_FAILED,
-    LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME,
-    LABEL_SANDBOX_NAMESPACE, LABEL_SANDBOX_WORKSPACE, SANDBOX_RUNTIME_IMAGE_BINARY_PATH,
-    SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED, WORKSPACE_VALIDATION_FAILED_MESSAGE,
-    extract_first_tar_entry, supervisor_image_should_refresh, temp_extract_container_name,
-    validate_linux_elf_binary,
+    LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID,
+    LABEL_SANDBOX_NAME, LABEL_SANDBOX_NAMESPACE, LABEL_SANDBOX_WORKSPACE,
+    SANDBOX_RUNTIME_IMAGE_BINARY_PATH, SUPERVISOR_EXIT_WORKSPACE_VALIDATION_FAILED,
+    WORKSPACE_VALIDATION_FAILED_MESSAGE, extract_first_tar_entry, supervisor_image_should_refresh,
+    temp_extract_container_name, validate_linux_elf_binary,
 };
 use openshell_core::gpu::{
     CdiGpuDefaultSelector, CdiGpuInventory, CdiGpuSelectionError, driver_gpu_requirements,
@@ -221,6 +221,13 @@ pub struct DockerComputeConfig {
     #[serde(skip)]
     pub supervisor_gateway_name: Option<String>,
 
+    /// Stable identity of the gateway deployment. The driver stamps it on the
+    /// containers and volumes it creates so a restarted gateway can recognize
+    /// its own leftovers. The gateway supplies it from `Configure`; driver
+    /// TOML cannot set it.
+    #[serde(skip)]
+    pub gateway_instance_id: Option<String>,
+
     /// Image containing the trusted `openshell-sandbox` binary.
     pub sandbox_runtime_image: Option<String>,
 
@@ -339,6 +346,7 @@ impl Default for DockerComputeConfig {
             host_gateway_ip: None,
             supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp::default(),
             supervisor_gateway_name: None,
+            gateway_instance_id: None,
             sandbox_runtime_image: None,
             supervisor_bin: None,
             supervisor_image: None,
@@ -381,6 +389,7 @@ struct DockerDriverRuntimeConfig {
     host_gateway_ip: Option<IpAddr>,
     supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp,
     supervisor_gateway_name: Option<String>,
+    gateway_instance_id: Option<String>,
     ssh_socket_path: String,
     guest_tls: Option<DockerGuestTlsPaths>,
     gpu: DockerGpuRuntimeCapabilities,
@@ -1000,7 +1009,13 @@ impl DockerComputeDriver {
                 matches!(endpoint.host(), Some(url::Host::Domain(host)) if host.eq_ignore_ascii_case(HOST_DOCKER_INTERNAL))
             })
         {
-            Some(resolve_docker_host_gateway(&docker, &supervisor_image_id, &docker_config.sandbox_label).await?)
+            Some(resolve_docker_host_gateway(
+                &docker,
+                &supervisor_image_id,
+                &docker_config.sandbox_label,
+                docker_config.gateway_instance_id.as_deref(),
+            )
+            .await?)
         } else {
             docker_supervisor_host_address(&supervisor_grpc_endpoint)
         };
@@ -1047,6 +1062,7 @@ impl DockerComputeDriver {
                 bridge_default_endpoint,
                 host_gateway_ip,
                 supervisor_gateway_name: docker_config.supervisor_gateway_name.clone(),
+                gateway_instance_id: docker_config.gateway_instance_id.clone(),
                 ssh_socket_path: docker_config.ssh_socket_path.clone(),
                 guest_tls,
                 gpu,
@@ -1657,6 +1673,7 @@ impl DockerComputeDriver {
         self.publish_sandbox_snapshot(pending_sandbox_snapshot(
             sandbox,
             &self.config.sandbox_namespace,
+            sandbox.labels.clone(),
             provisioning_condition(),
             false,
         ));
@@ -2193,7 +2210,10 @@ impl DockerComputeDriver {
         // Its runtime channel/key resources are not orphans during that gap.
         sandbox_ids.extend(image_update::pending_ids(&self.config)?);
 
-        let filters = managed_resource_label_filters(&self.config.sandbox_namespace, []);
+        let filters = managed_resource_label_filters(
+            &self.config.sandbox_namespace,
+            gateway_instance_label_filter(&self.config),
+        );
         let auxiliary = self
             .docker
             .list_containers(Some(
@@ -2239,14 +2259,16 @@ impl DockerComputeDriver {
                 .map_err(|error| internal_status("remove stale Docker auxiliary", error))?;
         }
 
-        let volume_filters = label_filters([
+        let mut volume_filter_values = vec![
             format!("{LABEL_MANAGED_BY}={LABEL_MANAGED_BY_VALUE}"),
             format!(
                 "{LABEL_SANDBOX_NAMESPACE}={}",
                 self.config.sandbox_namespace
             ),
             format!("{LABEL_ISOLATION_BACKEND}={LABEL_ISOLATION_BACKEND_OPEN_SHELL}"),
-        ]);
+        ];
+        volume_filter_values.extend(gateway_instance_label_filter(&self.config));
+        let volume_filters = label_filters(volume_filter_values);
         let volumes = self
             .docker
             .list_volumes(Some(
@@ -2788,6 +2810,7 @@ impl DockerComputeDriver {
                 sandbox: pending_sandbox_snapshot(
                     sandbox,
                     &self.config.sandbox_namespace,
+                    sandbox.labels.clone(),
                     provisioning_condition(),
                     false,
                 ),
@@ -2841,6 +2864,7 @@ impl DockerComputeDriver {
         let snapshot = pending_sandbox_snapshot(
             sandbox,
             &self.config.sandbox_namespace,
+            sandbox.labels.clone(),
             error_condition(failure.reason, &failure.message),
             false,
         );
@@ -3797,6 +3821,7 @@ fn sandbox_image(sandbox: &DriverSandbox) -> Option<String> {
 fn pending_sandbox_snapshot(
     sandbox: &DriverSandbox,
     namespace: &str,
+    labels: HashMap<String, String>,
     condition: DriverCondition,
     deleting: bool,
 ) -> DriverSandbox {
@@ -3815,6 +3840,7 @@ fn pending_sandbox_snapshot(
             ..Default::default()
         }),
         workspace: sandbox.workspace.clone(),
+        labels,
     }
 }
 
@@ -4400,14 +4426,14 @@ async fn create_docker_channel_volume(
     Ok(())
 }
 
-async fn create_docker_runtime_volume(
-    docker: &Docker,
+/// Ownership labels stamped on every Docker sandbox runtime volume. They are
+/// also what an existing volume is validated against, including a volume
+/// created by a pre-upgrade binary that carries no gateway identity.
+fn docker_runtime_volume_labels(
     sandbox: &DriverSandbox,
     config: &DockerDriverRuntimeConfig,
-    name: String,
-    create: bool,
-) -> Result<(), Status> {
-    let expected_labels = HashMap::from([
+) -> HashMap<String, String> {
+    HashMap::from([
         (
             LABEL_MANAGED_BY.to_string(),
             LABEL_MANAGED_BY_VALUE.to_string(),
@@ -4421,12 +4447,37 @@ async fn create_docker_runtime_volume(
             LABEL_ISOLATION_BACKEND.to_string(),
             LABEL_ISOLATION_BACKEND_OPEN_SHELL.to_string(),
         ),
-    ]);
+    ])
+}
+
+/// Labels sent with a volume-create request. The gateway identity is stamped
+/// on creation only. It is deliberately not part of the ownership labels
+/// checked on inspect, so a volume created by a pre-upgrade binary still
+/// validates when its sandbox starts again.
+fn docker_runtime_volume_create_labels(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> HashMap<String, String> {
+    let mut labels = docker_runtime_volume_labels(sandbox, config);
+    if let Some(id) = &config.gateway_instance_id {
+        labels.insert(LABEL_GATEWAY_ID.to_string(), id.clone());
+    }
+    labels
+}
+
+async fn create_docker_runtime_volume(
+    docker: &Docker,
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+    name: String,
+    create: bool,
+) -> Result<(), Status> {
+    let expected_labels = docker_runtime_volume_labels(sandbox, config);
     if create {
         docker
             .create_volume(VolumeCreateRequest {
                 name: Some(name.clone()),
-                labels: Some(expected_labels.clone()),
+                labels: Some(docker_runtime_volume_create_labels(sandbox, config)),
                 ..Default::default()
             })
             .await
@@ -5386,7 +5437,7 @@ fn docker_auxiliary_container_labels(
     config: &DockerDriverRuntimeConfig,
     role: &str,
 ) -> HashMap<String, String> {
-    HashMap::from([
+    let mut labels = HashMap::from([
         (
             LABEL_MANAGED_BY.to_string(),
             LABEL_MANAGED_BY_VALUE.to_string(),
@@ -5398,7 +5449,11 @@ fn docker_auxiliary_container_labels(
             config.sandbox_namespace.clone(),
         ),
         (LABEL_ISOLATION_ROLE.to_string(), role.to_string()),
-    ])
+    ]);
+    if let Some(id) = &config.gateway_instance_id {
+        labels.insert(LABEL_GATEWAY_ID.to_string(), id.clone());
+    }
+    labels
 }
 
 fn docker_supervisor_healthcheck() -> HealthConfig {
@@ -5565,6 +5620,29 @@ async fn docker_workload_image_environment(
     Ok(environment)
 }
 
+fn docker_control_process_labels(
+    sandbox: &DriverSandbox,
+    config: &DockerDriverRuntimeConfig,
+) -> HashMap<String, String> {
+    let mut labels = HashMap::from([
+        (LABEL_MANAGED_BY.to_string(), "openshell".to_string()),
+        (LABEL_SANDBOX_ID.to_string(), sandbox.id.clone()),
+        (LABEL_SANDBOX_NAME.to_string(), sandbox.name.clone()),
+        (
+            LABEL_SANDBOX_NAMESPACE.to_string(),
+            config.sandbox_namespace.clone(),
+        ),
+        (
+            LABEL_ISOLATION_ROLE.to_string(),
+            LABEL_ISOLATION_ROLE_SUPERVISOR.to_string(),
+        ),
+    ]);
+    if let Some(id) = &config.gateway_instance_id {
+        labels.insert(LABEL_GATEWAY_ID.to_string(), id.clone());
+    }
+    labels
+}
+
 async fn spawn_docker_control_process(
     docker: &Docker,
     sandbox: &DriverSandbox,
@@ -5660,19 +5738,7 @@ async fn spawn_docker_control_process(
     }
     let supervisor_archive = docker_supervisor_bundle_archive(sandbox, config).await?;
     stage_docker_supervisor_bundle(docker, sandbox, config, supervisor_archive).await?;
-    let labels = HashMap::from([
-        (LABEL_MANAGED_BY.to_string(), "openshell".to_string()),
-        (LABEL_SANDBOX_ID.to_string(), sandbox.id.clone()),
-        (LABEL_SANDBOX_NAME.to_string(), sandbox.name.clone()),
-        (
-            LABEL_SANDBOX_NAMESPACE.to_string(),
-            config.sandbox_namespace.clone(),
-        ),
-        (
-            LABEL_ISOLATION_ROLE.to_string(),
-            LABEL_ISOLATION_ROLE_SUPERVISOR.to_string(),
-        ),
-    ]);
+    let labels = docker_control_process_labels(sandbox, config);
     let mut command = vec![
         "--backend-descriptor-file".to_string(),
         runtime_descriptor_path,
@@ -6072,6 +6138,7 @@ async fn handle_docker_runtime_failure(
     let mut snapshot = pending_sandbox_snapshot(
         &context.sandbox,
         &context.sandbox_namespace,
+        context.sandbox.labels.clone(),
         error_condition(reason, &message),
         false,
     );
@@ -6490,6 +6557,9 @@ fn build_container_create_body_for_image(
         LABEL_ISOLATION_ROLE.to_string(),
         LABEL_ISOLATION_ROLE_SANDBOX.to_string(),
     );
+    if let Some(id) = &config.gateway_instance_id {
+        labels.insert(LABEL_GATEWAY_ID.to_string(), id.clone());
+    }
 
     Ok(ContainerCreateBody {
         image: Some(image.id.clone()),
@@ -6822,6 +6892,9 @@ fn sandbox_from_container_summary(summary: &ContainerSummary) -> Option<DriverSa
         spec: None,
         status: Some(driver_status_from_summary(summary, &name)),
         workspace,
+        // Observed labels, not the caller's template labels: this is what the
+        // gateway matches when reclaiming its own resources after a restart.
+        labels: labels.clone(),
     })
 }
 
@@ -6993,6 +7066,16 @@ fn managed_resource_label_filters(
     ];
     values.extend(extra_values);
     label_filters(values)
+}
+
+/// Label filter scoping startup cleanup to resources created by this gateway
+/// deployment. Absent for an older gateway that supplies no identity, which
+/// keeps the namespace-wide cleanup those gateways rely on.
+fn gateway_instance_label_filter(config: &DockerDriverRuntimeConfig) -> Option<String> {
+    config
+        .gateway_instance_id
+        .as_ref()
+        .map(|id| format!("{LABEL_GATEWAY_ID}={id}"))
 }
 
 /// Maximum Docker container name length. Docker's own limit is 253 bytes, but
@@ -7309,23 +7392,31 @@ fn validate_docker_host_gateway_ip(
     Ok(normalized)
 }
 
-fn docker_host_gateway_resolver_body(image: &str, namespace: &str) -> ContainerCreateBody {
+fn docker_host_gateway_resolver_body(
+    image: &str,
+    namespace: &str,
+    gateway_instance_id: Option<&str>,
+) -> ContainerCreateBody {
+    let mut labels = HashMap::from([
+        (
+            LABEL_MANAGED_BY.to_string(),
+            LABEL_MANAGED_BY_VALUE.to_string(),
+        ),
+        (LABEL_SANDBOX_NAMESPACE.to_string(), namespace.to_string()),
+        (
+            LABEL_ISOLATION_ROLE.to_string(),
+            LABEL_ISOLATION_ROLE_STAGING.to_string(),
+        ),
+    ]);
+    if let Some(id) = gateway_instance_id {
+        labels.insert(LABEL_GATEWAY_ID.to_string(), id.to_string());
+    }
     ContainerCreateBody {
         image: Some(image.to_string()),
         user: Some(format!("{SUPERVISOR_UID}:{SUPERVISOR_GID}")),
         entrypoint: Some(vec![SUPERVISOR_IMAGE_CONTROL_BINARY_PATH.to_string()]),
         cmd: Some(vec!["--help".to_string()]),
-        labels: Some(HashMap::from([
-            (
-                LABEL_MANAGED_BY.to_string(),
-                LABEL_MANAGED_BY_VALUE.to_string(),
-            ),
-            (LABEL_SANDBOX_NAMESPACE.to_string(), namespace.to_string()),
-            (
-                LABEL_ISOLATION_ROLE.to_string(),
-                LABEL_ISOLATION_ROLE_STAGING.to_string(),
-            ),
-        ])),
+        labels: Some(labels),
         host_config: Some(HostConfig {
             network_mode: Some("none".to_string()),
             extra_hosts: Some(vec![format!("{HOST_OPEN_SHELL_INTERNAL}:host-gateway")]),
@@ -7379,6 +7470,7 @@ async fn resolve_docker_host_gateway(
     docker: &Docker,
     image: &str,
     namespace: &str,
+    gateway_instance_id: Option<&str>,
 ) -> CoreResult<IpAddr> {
     let name = format!("{}-host-gateway", temp_extract_container_name());
     let result = tokio::time::timeout(HOST_GATEWAY_RESOLUTION_TIMEOUT, async {
@@ -7389,7 +7481,7 @@ async fn resolve_docker_host_gateway(
                         .name(name.as_str())
                         .build(),
                 ),
-                docker_host_gateway_resolver_body(image, namespace),
+                docker_host_gateway_resolver_body(image, namespace, gateway_instance_id),
             )
             .await
             .map_err(|error| {

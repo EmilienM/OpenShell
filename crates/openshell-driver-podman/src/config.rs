@@ -52,6 +52,12 @@ pub struct PodmanComputeConfig {
     /// supplies its own name; driver TOML cannot set it.
     #[serde(skip)]
     pub supervisor_gateway_name: Option<String>,
+    /// Stable identity of the gateway deployment. The driver stamps it on the
+    /// containers it creates so a restarted gateway can recognize its own
+    /// leftovers. The gateway supplies it from `Configure`; driver TOML cannot
+    /// set it.
+    #[serde(skip)]
+    pub gateway_instance_id: Option<String>,
     /// Port the gateway server is actually listening on.
     ///
     /// Used by the driver's auto-detection fallback when `grpc_endpoint`
@@ -601,6 +607,7 @@ impl Default for PodmanComputeConfig {
             grpc_endpoint: String::new(),
             supervisor_otlp: openshell_core::sandbox_env::SupervisorOtlp::default(),
             supervisor_gateway_name: None,
+            gateway_instance_id: None,
             gateway_port: openshell_core::config::DEFAULT_SERVER_PORT,
             ssh_socket_path: openshell_core::container_paths::SSH_SOCKET_PATH.to_string(),
             network_name: DEFAULT_NETWORK_NAME.to_string(),

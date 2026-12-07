@@ -230,7 +230,11 @@ impl ResourceAdmissionConfig {
     }
 }
 
-fn valid_label_value(value: &str) -> bool {
+/// Whether `value` is a valid compute-platform label value.
+///
+/// Kubernetes-style rule: at most 63 bytes, alphanumeric at both ends, and
+/// only alphanumerics, `-`, `_`, and `.` in between. An empty value is valid.
+pub fn valid_label_value(value: &str) -> bool {
     value.is_empty()
         || (value.len() <= 63
             && value

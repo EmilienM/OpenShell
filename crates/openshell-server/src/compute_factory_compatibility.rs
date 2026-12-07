@@ -111,6 +111,7 @@ async fn registered_runtime(factory: impl ComputeDriverFactory + 'static) -> cra
         &selection,
         &config,
         startup,
+        "test-instance",
         store,
         crate::sandbox_index::SandboxIndex::new(),
         crate::sandbox_watch::SandboxWatchBus::new(),

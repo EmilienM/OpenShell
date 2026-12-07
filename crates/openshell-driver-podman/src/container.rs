@@ -41,7 +41,8 @@ fn is_selinux_enabled() -> bool {
 }
 
 pub use openshell_core::driver_utils::{
-    LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_NAMESPACE, LABEL_SANDBOX_WORKSPACE,
+    LABEL_GATEWAY_ID, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_NAMESPACE,
+    LABEL_SANDBOX_WORKSPACE,
 };
 
 /// Label applied to all managed containers.
@@ -837,7 +838,7 @@ fn build_env(
 ///
 /// User-supplied labels are inserted first so that the managed labels
 /// always win -- preventing template overrides of internal tracking labels.
-fn build_labels(sandbox: &DriverSandbox) -> BTreeMap<String, String> {
+fn build_labels(sandbox: &DriverSandbox, config: &PodmanComputeConfig) -> BTreeMap<String, String> {
     let template = sandbox.spec.as_ref().and_then(|s| s.template.as_ref());
 
     let mut labels: BTreeMap<String, String> = BTreeMap::new();
@@ -859,6 +860,9 @@ fn build_labels(sandbox: &DriverSandbox) -> BTreeMap<String, String> {
     labels.insert(LABEL_SANDBOX_NAMESPACE.into(), sandbox.namespace.clone());
     labels.insert(LABEL_SANDBOX_WORKSPACE.into(), sandbox.workspace.clone());
     labels.insert(LABEL_MANAGED.into(), "true".into());
+    if let Some(id) = &config.gateway_instance_id {
+        labels.insert(LABEL_GATEWAY_ID.into(), id.clone());
+    }
 
     labels
 }
@@ -1277,7 +1281,7 @@ fn build_base_spec(
     let name = container_name(&sandbox.workspace, &sandbox.name, &sandbox.id);
 
     let env = build_env(sandbox, config, &image.requested_image, &image.oci_user)?;
-    let mut labels = build_labels(sandbox);
+    let mut labels = build_labels(sandbox, config);
     labels.insert(
         "openshell.ai/runtime-binary-source".into(),
         supervisor_bin_path
@@ -3386,7 +3390,25 @@ mod tests {
             spec: None,
             status: None,
             workspace: String::new(),
+            labels: std::collections::HashMap::default(),
         }
+    }
+
+    #[test]
+    fn build_labels_include_the_gateway_instance() {
+        let sandbox = test_sandbox("sandbox", "demo");
+        let config = PodmanComputeConfig {
+            gateway_instance_id: Some("gateway-instance-1".to_string()),
+            ..PodmanComputeConfig::default()
+        };
+        let labels = build_labels(&sandbox, &config);
+        assert_eq!(
+            labels.get(LABEL_GATEWAY_ID).map(String::as_str),
+            Some("gateway-instance-1")
+        );
+
+        let labels = build_labels(&sandbox, &PodmanComputeConfig::default());
+        assert!(!labels.contains_key(LABEL_GATEWAY_ID));
     }
 
     fn cdi_devices_config(device_ids: &[&str]) -> prost_types::Struct {
