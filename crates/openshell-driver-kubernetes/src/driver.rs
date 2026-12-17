@@ -33,7 +33,7 @@ use k8s_openapi::api::authentication::v1::{
 };
 use k8s_openapi::api::core::v1::{
     ConfigMap, Event as KubeEventObj, Namespace, Node, PersistentVolumeClaimVolumeSource, Pod,
-    Secret, Service, ServiceAccount, Volume, VolumeMount,
+    PodStatus, Secret, Service, ServiceAccount, Volume, VolumeMount,
 };
 use k8s_openapi::api::networking::v1::{
     NetworkPolicy, NetworkPolicyIngressRule, NetworkPolicyPeer, NetworkPolicyPort,
@@ -53,8 +53,9 @@ use kube::{Client, Error as KubeError};
 use openshell_core::NetworkSupervisorTrustBundle;
 use openshell_core::driver_mounts;
 use openshell_core::driver_utils::{
-    LABEL_GATEWAY_ID, LABEL_MANAGED_BY, LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID,
-    LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE, openshell_sandbox_label_selector,
+    CONDITION_POD_EVICTION, CONDITION_POD_FAILED, LABEL_GATEWAY_ID, LABEL_MANAGED_BY,
+    LABEL_MANAGED_BY_VALUE, LABEL_SANDBOX_ID, LABEL_SANDBOX_NAME, LABEL_SANDBOX_WORKSPACE,
+    TERMINAL_KUBELET_POD_REASONS, openshell_sandbox_label_selector,
 };
 use openshell_core::gpu::{driver_gpu_requirements, effective_driver_gpu_count};
 use openshell_core::progress::{
@@ -7981,6 +7982,13 @@ async fn sandbox_runtime_workload_pod(
 
 /// Final state of the workload's agent container. A Pod being deleted is a
 /// lifecycle transition, not a runtime termination.
+///
+/// The gateway resolves an Evicted-cause termination as the main-process
+/// result so the restart policy applies, while the Ready condition keeps the
+/// kubelet verdict for sandboxes without a restart. Preempted and Shutdown
+/// pods carry a `deletionTimestamp` (or are node-removed), so this function
+/// produces no termination for them and their resolution, when it happens,
+/// comes from a supervisor report.
 fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
     if pod.metadata.deletion_timestamp.is_some() {
         return None;
@@ -7999,7 +8007,7 @@ fn workload_runtime_termination(pod: &Pod) -> Option<DriverRuntimeTermination> {
     let pod_reason = status.reason.as_deref().unwrap_or_default();
     let (cause, reason) = if container_reason == "OOMKilled" {
         (DriverRuntimeTerminationCause::OutOfMemory, container_reason)
-    } else if pod_reason == "Evicted" {
+    } else if pod_reason == CONDITION_POD_EVICTION {
         (DriverRuntimeTerminationCause::Evicted, pod_reason)
     } else {
         (DriverRuntimeTerminationCause::Exited, container_reason)
@@ -8094,6 +8102,19 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         ));
         let (dependencies, (workload_generation, workload_pod), supervisor_generation) =
             tokio::join!(dependencies, workload_generation, supervisor_generation);
+        // Capture the controller's Ready verdict as copied from the CR
+        // before any dependency-availability downgrade rewrites it. The
+        // gate in the enrichment below needs the original reason, and
+        // `mark_sandbox_not_ready` overwrites the condition
+        // unconditionally. A stop or bootstrap in progress has already
+        // rewritten it to `DependenciesNotReady`, so it keeps winning.
+        let controller_ready = sandbox.status.as_ref().and_then(|status| {
+            status
+                .conditions
+                .iter()
+                .find(|condition| condition.r#type == "Ready")
+                .cloned()
+        });
         if let Some(status) = sandbox.status.as_mut() {
             status.runtime_termination = workload_pod
                 .as_ref()
@@ -8123,6 +8144,14 @@ async fn sandbox_from_object_with_sandbox_runtime_readiness(
         {
             mark_sandbox_runtime_control_unavailable(&mut sandbox);
         }
+        // A terminal verdict on the workload Pod wins over the transient
+        // downgrade above, so a real eviction is reported even when the
+        // downgrade fired first.
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            controller_ready.as_ref(),
+            workload_pod.as_ref(),
+        );
     }
     Ok((name, sandbox))
 }
@@ -8212,6 +8241,84 @@ fn mark_sandbox_not_ready(sandbox: &mut Sandbox, reason: &str, message: &str) {
             transition_time: None,
         });
     }
+}
+
+/// Whether the Pod is terminally failed. The phase `Failed` admits any
+/// non-empty reason, while the known-terminal kubelet reasons
+/// (`TERMINAL_KUBELET_POD_REASONS`) admit a pod whose phase still reads
+/// `Running` (the eviction grace window, where the kubelet has stamped
+/// `status.reason` but not flipped the phase yet). A
+/// `Pending` pod's `Unschedulable` matches neither arm on purpose: it is a
+/// scheduler-transient state, not a terminal verdict.
+fn is_terminally_failed_pod(status: &PodStatus) -> bool {
+    status.phase.as_deref() == Some("Failed")
+        || status
+            .reason
+            .as_deref()
+            .is_some_and(|reason| TERMINAL_KUBELET_POD_REASONS.contains(&reason))
+}
+
+/// Rewrite the Ready condition with the workload Pod's terminal reason.
+///
+/// The agent-sandbox controller reports a failed Pod only through the
+/// generic `PodFailed` reason. When the kubelet evicts the workload Pod
+/// (node pressure, priority preemption), the Pod's `status.reason` names
+/// the real cause, so surface it and the kubelet message instead of the
+/// generic verdict.
+///
+/// Fires regardless of `deletionTimestamp` and container status: an evicted
+/// Pod is often already mid-deletion, which is exactly the window this
+/// covers. `controller_ready` must be the Ready condition as copied from
+/// the object before the dependency-availability mark rewrote it; that
+/// mark overwrites the reason unconditionally, so a gate on the live
+/// condition would never fire where the mark fired (a co-evicted node
+/// takes the supervisor Pod too while the workload Pod is still readable).
+/// When the Pod is gone or UID-mismatched (`pod` is `None`) the call is a
+/// no-op and any downgrade stands.
+fn enrich_pod_failed_condition_with_pod_status(
+    sandbox: &mut Sandbox,
+    controller_ready: Option<&SandboxCondition>,
+    pod: Option<&Pod>,
+) {
+    let Some(ready) = controller_ready else {
+        return;
+    };
+    if !ready.status.eq_ignore_ascii_case("false")
+        || !ready.reason.eq_ignore_ascii_case(CONDITION_POD_FAILED)
+    {
+        return;
+    }
+    let Some(status) = pod.and_then(|pod| pod.status.as_ref()) else {
+        return;
+    };
+    let pod_reason = status.reason.as_deref().unwrap_or_default();
+    if pod_reason.is_empty() || !is_terminally_failed_pod(status) {
+        return;
+    }
+    let pod_message = status.message.as_deref().unwrap_or_default();
+    let message = if pod_message.is_empty() {
+        // Never blank the verdict: restore the controller's wording.
+        ready.message.clone()
+    } else {
+        pod_message.to_string()
+    };
+    let Some(status) = sandbox.status.as_mut() else {
+        return;
+    };
+    // Nothing between the capture and this rewrite can remove a Ready
+    // condition, so an absent one means there is nothing to enrich.
+    // Rewrite in place or skip; never fabricate a condition.
+    let Some(condition) = status
+        .conditions
+        .iter_mut()
+        .find(|condition| condition.r#type == "Ready")
+    else {
+        return;
+    };
+    condition.reason = pod_reason.to_string();
+    condition.message = message;
+    // Keep the live condition's transition time (already CR-validated at
+    // capture) rather than minting a fresh one.
 }
 
 fn sandbox_runtime_should_run(obj: &DynamicObject) -> bool {
@@ -13222,6 +13329,482 @@ mod tests {
         assert!(steps.lock().unwrap().is_empty());
     }
 
+    /// A driver whose client answers the readiness reads matched by path,
+    /// not in order: the availability dependencies are fetched concurrently,
+    /// so request order is not part of the contract. Every served response
+    /// is read-only. The returned handle must be empty once the snapshot
+    /// builder returns.
+    fn path_matched_read_driver(
+        steps: Vec<KubeTestStep>,
+    ) -> (
+        KubernetesComputeDriver,
+        Arc<std::sync::Mutex<VecDeque<KubeTestStep>>>,
+    ) {
+        let pending = Arc::new(std::sync::Mutex::new(VecDeque::from(steps)));
+        let remaining = pending.clone();
+        let service = tower::service_fn(move |request: http::Request<kube::client::Body>| {
+            let pending = pending.clone();
+            async move {
+                let method = request.method().clone();
+                let path = request.uri().path().to_string();
+                assert_eq!(method, http::Method::GET);
+                let mut pending = pending.lock().unwrap();
+                let index = pending
+                    .iter()
+                    .position(|(step_method, step_path, _)| {
+                        *step_method == method && *step_path == path.as_str()
+                    })
+                    .unwrap_or_else(|| panic!("unexpected read {path}"));
+                let (_, _, response) = pending.remove(index).unwrap();
+                Ok::<_, std::convert::Infallible>(response)
+            }
+        });
+        let client = Client::new(service, "openshell");
+        let driver = KubernetesComputeDriver {
+            client: client.clone(),
+            watch_client: client,
+            sandbox_api_version: Arc::new(OnceCell::new()),
+            lifecycle_gates: Arc::default(),
+
+            config: KubernetesComputeConfig::default(),
+            network_trust_bundle: None,
+            operator_allowlist: None,
+            shared_supervisor: None,
+            warm_supervision: None,
+        };
+        (driver, remaining)
+    }
+
+    /// A Sandbox CR whose agent-sandbox controller already published the
+    /// current-generation verdict: `Ready=False/PodFailed`, one generation
+    /// past the CR's `generation: 3`.
+    fn eviction_snapshot_cr() -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": "sandbox-cr",
+                "namespace": "openshell",
+                "uid": "cr-uid",
+                "generation": 3,
+                "resourceVersion": "42",
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_SANDBOX_ID: "sandbox-1",
+                    LABEL_SANDBOX_NAME: "sandbox-name",
+                    LABEL_SANDBOX_WORKSPACE: "team-a",
+                },
+                "annotations": {
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: "workload-uid",
+                    ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: "supervisor-uid",
+                },
+            },
+            "status": {
+                "sandboxName": "sandbox-name",
+                "agentPod": "sandbox-cr",
+                "conditions": [{
+                    "type": "Ready",
+                    "status": "False",
+                    "reason": "PodFailed",
+                    "message": "Pod failed",
+                    "observedGeneration": 3,
+                    "lastTransitionTime": "2026-12-10T12:00:00Z",
+                }]
+            }
+        }))
+        .expect("valid eviction snapshot CR")
+    }
+
+    /// The eviction snapshot CR with an arbitrary `status.conditions`
+    /// list, for the generation-gate and no-verdict cases. The gate lives
+    /// in `status_from_object`, so a CR condition must not reach the
+    /// snapshot-level enrichment unless it observes the current generation.
+    fn eviction_snapshot_cr_with_conditions(conditions: serde_json::Value) -> DynamicObject {
+        serde_json::from_value(serde_json::json!({
+            "apiVersion": "agents.x-k8s.io/v1beta1",
+            "kind": "Sandbox",
+            "metadata": {
+                "name": "sandbox-cr",
+                "namespace": "openshell",
+                "uid": "cr-uid",
+                "generation": 3,
+                "resourceVersion": "42",
+                "labels": {
+                    LABEL_MANAGED_BY: LABEL_MANAGED_BY_VALUE,
+                    LABEL_SANDBOX_ID: "sandbox-1",
+                    LABEL_SANDBOX_NAME: "sandbox-name",
+                    LABEL_SANDBOX_WORKSPACE: "team-a",
+                },
+                "annotations": {
+                    ANNOTATION_SANDBOX_RUNTIME_WORKLOAD_UID: "workload-uid",
+                    ANNOTATION_SANDBOX_RUNTIME_SUPERVISOR_UID: "supervisor-uid",
+                },
+            },
+            "status": {
+                "sandboxName": "sandbox-name",
+                "agentPod": "sandbox-cr",
+                "conditions": conditions,
+            }
+        }))
+        .expect("valid eviction snapshot CR")
+    }
+
+    /// The eviction snapshot CR with a held launch failure: the create's
+    /// rollback is pending, so the launch verdict stands even though a
+    /// failed workload Pod is readable.
+    fn launch_failed_eviction_snapshot_cr() -> DynamicObject {
+        let mut cr = eviction_snapshot_cr();
+        let annotations = cr
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("eviction snapshot CR annotations");
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING.to_string(),
+            "true".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
+            "create".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_LAUNCH_FAILURE.to_string(),
+            "no supervisor attached on node node-a within 300s".to_string(),
+        );
+        cr
+    }
+
+    /// The eviction snapshot CR mid-stop: the bootstrap marks rewrite
+    /// Ready to `DependenciesNotReady` before the enrichment capture
+    /// happens.
+    fn stop_in_progress_eviction_snapshot_cr() -> DynamicObject {
+        let mut cr = eviction_snapshot_cr();
+        let annotations = cr
+            .metadata
+            .annotations
+            .as_mut()
+            .expect("eviction snapshot CR annotations");
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAPPING.to_string(),
+            "true".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_OPERATION.to_string(),
+            "stop".to_string(),
+        );
+        annotations.insert(
+            ANNOTATION_SANDBOX_RUNTIME_BOOTSTRAP_PHASE.to_string(),
+            SandboxRuntimeBootstrapPhase::Suspending
+                .as_str()
+                .to_string(),
+        );
+        cr
+    }
+
+    fn eviction_workload_pod_json(uid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {"name": "sandbox-cr", "namespace": "openshell", "uid": uid},
+            "status": {
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory.",
+                "containerStatuses": [{
+                    "name": "agent", "image": "i", "imageID": "",
+                    "ready": false, "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 143, "reason": "Error"}}
+                }]
+            }
+        })
+    }
+
+    fn healthy_supervisor_pod_json() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": "os-supervisor-sandbox-1",
+                "namespace": "openshell",
+                "uid": "supervisor-uid"
+            },
+            "spec": {"containers": []},
+            "status": {
+                "phase": "Running",
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    }
+
+    fn boundary_service_json() -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "v1",
+            "kind": "Service",
+            "metadata": {"name": "os-boundary-sandbox-1", "namespace": "openshell"}
+        })
+    }
+
+    fn fence_policy_json(name: &str) -> serde_json::Value {
+        serde_json::json!({
+            "apiVersion": "networking.k8s.io/v1",
+            "kind": "NetworkPolicy",
+            "metadata": {"name": name, "namespace": "openshell"}
+        })
+    }
+
+    fn eviction_readiness_steps(
+        supervisor: &dyn Fn() -> http::Response<kube::client::Body>,
+        workload_pod_uid: &str,
+    ) -> Vec<KubeTestStep> {
+        vec![
+            // The readiness probe reads the supervisor Pod twice: once as a
+            // control dependency and once for the supervisor generation.
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1",
+                supervisor(),
+            ),
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/os-supervisor-sandbox-1",
+                supervisor(),
+            ),
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/services/os-boundary-sandbox-1",
+                kube_test_response(http::StatusCode::OK, boundary_service_json()),
+            ),
+            (
+                http::Method::GET,
+                "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-workloads",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    fence_policy_json("openshell-sandbox-workloads"),
+                ),
+            ),
+            (
+                http::Method::GET,
+                "/apis/networking.k8s.io/v1/namespaces/openshell/networkpolicies/openshell-sandbox-supervisors",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    fence_policy_json("openshell-sandbox-supervisors"),
+                ),
+            ),
+            (
+                http::Method::GET,
+                "/api/v1/namespaces/openshell/pods/sandbox-cr",
+                kube_test_response(
+                    http::StatusCode::OK,
+                    eviction_workload_pod_json(workload_pod_uid),
+                ),
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_reports_the_kubelet_reason() {
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(ready.message, "The node was low on resource: memory.");
+        // The CR-validated transition time survives the rewrite; a freshly
+        // minted one would be rejected by validate_driver_sandbox_timestamps.
+        let captured_time: prost_types::Timestamp =
+            "2026-12-10T12:00:00Z".parse().expect("valid timestamp");
+        assert_eq!(ready.transition_time, Some(captured_time));
+        let termination = snapshot
+            .status
+            .as_ref()
+            .and_then(|status| status.runtime_termination.as_ref())
+            .expect("runtime termination");
+        assert_eq!(
+            termination.cause,
+            DriverRuntimeTerminationCause::Evicted as i32
+        );
+        assert_eq!(termination.exit_code, 143);
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_reports_the_kubelet_reason_when_the_supervisor_is_gone() {
+        // The ordering-bug catcher: the supervisor Pod is gone, so the
+        // dependency-availability downgrade fires. The enriched terminal
+        // reason must still win.
+        let supervisor = || kube_test_not_found("pods", "os-supervisor-sandbox-1");
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(ready.message, "The node was low on resource: memory.");
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_keeps_the_downgrade_without_a_uid_matching_pod() {
+        // A UID mismatch means the workload Pod object is not ours; the
+        // workload generation is unavailable, so the downgrade fires and
+        // nothing is enriched.
+        let supervisor = || kube_test_not_found("pods", "os-supervisor-sandbox-1");
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "someone-else"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "DependenciesNotReady");
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_ignores_a_stale_generation_pod_failed_condition() {
+        // observedGeneration 2 against generation 3: the generation filter
+        // drops the verdict, so the snapshot must not carry an enriched
+        // Ready reason even though the workload Pod is terminally failed.
+        let conditions = serde_json::json!([{
+            "type": "Ready",
+            "status": "False",
+            "reason": CONDITION_POD_FAILED,
+            "message": "Pod failed",
+            "observedGeneration": 2,
+            "lastTransitionTime": "2026-12-10T12:00:00Z",
+        }]);
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr_with_conditions(conditions),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let conditions = &snapshot.status.as_ref().expect("status").conditions;
+        assert!(
+            conditions
+                .iter()
+                .all(|condition| condition.r#type != "Ready"),
+            "a stale PodFailed verdict must not reach the snapshot: {conditions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_ignores_a_cr_without_a_ready_condition() {
+        // No current-generation Ready verdict means nothing to enrich; the
+        // workload Pod's terminal state must not be reported either.
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            eviction_snapshot_cr_with_conditions(serde_json::json!([])),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let conditions = &snapshot.status.as_ref().expect("status").conditions;
+        assert!(
+            conditions
+                .iter()
+                .all(|condition| condition.r#type != "Ready"),
+            "a CR without a Ready condition must not gain one: {conditions:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_keeps_the_launch_failure_verdict() {
+        // A create whose supervisor never attached stays pinned as
+        // SandboxRuntimeLaunchFailed until its rollback deletes the
+        // sandbox; a readable Failed/Evicted workload Pod must not rename
+        // that verdict. The launch failure short-circuits the readiness
+        // reads, so the scripted driver serves nothing.
+        let (driver, remaining) = path_matched_read_driver(Vec::new());
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            launch_failed_eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "SandboxRuntimeLaunchFailed");
+        assert_eq!(
+            ready.message,
+            "no supervisor attached on node node-a within 300s"
+        );
+        assert!(
+            !snapshot
+                .status
+                .as_ref()
+                .expect("status")
+                .conditions
+                .iter()
+                .any(|condition| condition.reason == CONDITION_POD_EVICTION),
+            "the kubelet reason must not leak into a held launch failure"
+        );
+    }
+
+    #[tokio::test]
+    async fn eviction_snapshot_stop_in_progress_keeps_dependencies_not_ready() {
+        // A stop in progress rewrites Ready to DependenciesNotReady before
+        // the capture, so the enrichment gate sees the stop verdict, not
+        // the controller's PodFailed.
+        let supervisor = || kube_test_response(http::StatusCode::OK, healthy_supervisor_pod_json());
+        let (driver, remaining) =
+            path_matched_read_driver(eviction_readiness_steps(&supervisor, "workload-uid"));
+        let (_name, snapshot) = sandbox_from_object_with_sandbox_runtime_readiness(
+            &driver.client,
+            None,
+            "openshell",
+            stop_in_progress_eviction_snapshot_cr(),
+        )
+        .await
+        .expect("snapshot");
+        assert!(remaining.lock().unwrap().is_empty());
+
+        let ready = ready_condition(&snapshot);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, "DependenciesNotReady");
+    }
+
     #[test]
     fn bootstrap_phase_round_trips_releasing() {
         let phase = SandboxRuntimeBootstrapPhase::Releasing;
@@ -17778,6 +18361,363 @@ mod tests {
                 "2026-12-03T12:00:00Z".parse().unwrap(),
             ));
         assert!(workload_runtime_termination(&deleted).is_none());
+    }
+
+    fn sandbox_with_ready(status: &str, reason: &str, message: &str) -> Sandbox {
+        Sandbox {
+            status: Some(SandboxStatus {
+                conditions: vec![SandboxCondition {
+                    r#type: "Ready".to_string(),
+                    status: status.to_string(),
+                    reason: reason.to_string(),
+                    message: message.to_string(),
+                    transition_time: None,
+                }],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn ready_condition(sandbox: &Sandbox) -> &SandboxCondition {
+        sandbox
+            .status
+            .as_ref()
+            .expect("sandbox status")
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .expect("ready condition")
+    }
+
+    fn enrich_test_sandbox(
+        pod_status: Option<serde_json::Value>,
+        deletion_timestamp: bool,
+    ) -> (Sandbox, Option<Pod>) {
+        let sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, "Pod failed");
+        let pod = pod_status.map(|status| {
+            let mut pod = workload_pod(status);
+            if deletion_timestamp {
+                pod.metadata.deletion_timestamp =
+                    Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
+                        "2026-12-10T12:00:30Z".parse().unwrap(),
+                    ));
+            }
+            pod
+        });
+        (sandbox, pod)
+    }
+
+    #[test]
+    fn eviction_enrichment_replaces_the_controller_reason() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory.",
+                "containerStatuses": [{
+                    "name": "agent", "image": "i", "imageID": "", "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 143, "reason": "Error"}}
+                }]
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.status, "False");
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(ready.message, "The node was low on resource: memory.");
+    }
+
+    #[test]
+    fn eviction_enrichment_covers_a_pod_already_mid_deletion() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory."
+            })),
+            true,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_EVICTION);
+    }
+
+    #[test]
+    fn eviction_enrichment_covers_the_grace_window_before_the_phase_flips() {
+        // kubelet stamps status.reason before the phase flips, so an
+        // eviction in flight reads phase=Running with reason=Evicted.
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Running",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "The node was low on resource: memory."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_EVICTION);
+    }
+
+    #[test]
+    fn eviction_enrichment_admits_any_reason_on_a_failed_pod() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "reason": "Preempted",
+                "message": "Pod was preempted."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, "Preempted");
+    }
+
+    #[test]
+    fn eviction_enrichment_ignores_a_pending_pod() {
+        // Unschedulable is a scheduler-transient state, not a terminal
+        // verdict: a Pending pod must not stamp it into a terminal
+        // classification.
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Pending",
+                "reason": "Unschedulable",
+                "message": "0/3 nodes are available: pod has unbound immediate PersistentVolumeClaims."
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
+    }
+
+    #[test]
+    fn eviction_enrichment_ignores_a_succeeded_pod() {
+        let (mut sandbox, pod) =
+            enrich_test_sandbox(Some(serde_json::json!({ "phase": "Succeeded" })), false);
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_the_controller_reason_without_a_pod_reason() {
+        // A Failed pod without a reason keeps PodFailed; genuine container
+        // crashes must not be renamed.
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({
+                "phase": "Failed",
+                "containerStatuses": [{
+                    "name": "agent", "image": "i", "imageID": "", "ready": false,
+                    "restartCount": 0,
+                    "state": {"terminated": {"exitCode": 1, "reason": "Error"}}
+                }]
+            })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        assert_eq!(ready_condition(&sandbox).reason, CONDITION_POD_FAILED);
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_the_controller_message_without_a_pod_message() {
+        let (mut sandbox, pod) = enrich_test_sandbox(
+            Some(serde_json::json!({ "phase": "Failed", "reason": CONDITION_POD_EVICTION })),
+            false,
+        );
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            pod.as_ref(),
+        );
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(ready.message, "Pod failed");
+    }
+
+    #[test]
+    fn eviction_enrichment_leaves_other_captured_conditions_untouched() {
+        for (status, reason) in [
+            ("True", CONDITION_POD_FAILED),
+            ("False", "SandboxRuntimeLaunchFailed"),
+        ] {
+            let mut sandbox = sandbox_with_ready(status, reason, "verdict");
+            let controller_ready = ready_condition(&sandbox).clone();
+            let pod = workload_pod(serde_json::json!({
+                "phase": "Failed",
+                "reason": CONDITION_POD_EVICTION,
+                "message": "kubelet says no"
+            }));
+            enrich_pod_failed_condition_with_pod_status(
+                &mut sandbox,
+                Some(&controller_ready),
+                Some(&pod),
+            );
+            let ready = ready_condition(&sandbox);
+            assert_eq!(ready.reason, reason, "{status} {reason}");
+            assert_eq!(ready.message, "verdict", "{status} {reason}");
+        }
+    }
+
+    #[test]
+    fn eviction_enrichment_noops_without_a_pod() {
+        let mut sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, "Pod failed");
+        let controller_ready = ready_condition(&sandbox).clone();
+        enrich_pod_failed_condition_with_pod_status(&mut sandbox, Some(&controller_ready), None);
+        let ready = ready_condition(&sandbox);
+        assert_eq!(ready.reason, CONDITION_POD_FAILED);
+        assert_eq!(ready.message, "Pod failed");
+    }
+
+    #[test]
+    fn eviction_enrichment_covers_preempted_and_shutdown_in_the_grace_window() {
+        // The kubelet stamps status.reason for eviction, preemption, and
+        // node shutdown while the phase can still read Running; all three
+        // known-terminal reasons admit the pod before the phase flips.
+        for reason in ["Preempted", "Shutdown"] {
+            let (mut sandbox, pod) = enrich_test_sandbox(
+                Some(serde_json::json!({
+                    "phase": "Running",
+                    "reason": reason,
+                    "message": "node reclaiming the pod"
+                })),
+                false,
+            );
+            let controller_ready = ready_condition(&sandbox).clone();
+            enrich_pod_failed_condition_with_pod_status(
+                &mut sandbox,
+                Some(&controller_ready),
+                pod.as_ref(),
+            );
+            let ready = ready_condition(&sandbox);
+            assert_eq!(ready.reason, reason, "{reason}");
+            assert_eq!(ready.message, "node reclaiming the pod", "{reason}");
+        }
+    }
+
+    #[test]
+    fn eviction_enrichment_keeps_the_captured_transition_time() {
+        // The captured timestamp is CR-validated; a fresh one would be
+        // rejected by validate_driver_sandbox_timestamps.
+        let captured_time: prost_types::Timestamp =
+            "2026-12-10T12:00:00Z".parse().expect("valid timestamp");
+        let mut sandbox = sandbox_with_ready("False", CONDITION_POD_FAILED, "Pod failed");
+        sandbox.status.as_mut().expect("sandbox status").conditions[0].transition_time =
+            Some(captured_time);
+        let controller_ready = ready_condition(&sandbox).clone();
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION,
+            "message": "The node was low on resource: memory."
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        assert_eq!(
+            ready_condition(&sandbox).transition_time,
+            Some(captured_time)
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_skips_when_the_live_status_lost_the_ready_condition() {
+        // Nothing rewrites the condition list between capture and enrich
+        // today, so an absent Ready condition in the live status means
+        // there is nothing to enrich: return without fabricating one.
+        let captured_time: prost_types::Timestamp =
+            "2026-12-10T12:00:00Z".parse().expect("valid timestamp");
+        let mut sandbox = Sandbox {
+            status: Some(SandboxStatus {
+                conditions: Vec::new(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let controller_ready = SandboxCondition {
+            r#type: "Ready".to_string(),
+            status: "False".to_string(),
+            reason: CONDITION_POD_FAILED.to_string(),
+            message: "Pod failed".to_string(),
+            transition_time: Some(captured_time),
+        };
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION,
+            "message": "The node was low on resource: memory."
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        assert!(
+            sandbox
+                .status
+                .as_ref()
+                .is_some_and(|status| status.conditions.is_empty()),
+            "the enricher must not fabricate a Ready condition"
+        );
+    }
+
+    #[test]
+    fn eviction_enrichment_returns_quietly_without_a_status() {
+        // A sandbox record with no status at all: the enricher must not
+        // fabricate one.
+        let mut sandbox = Sandbox::default();
+        let controller_ready = SandboxCondition {
+            r#type: "Ready".to_string(),
+            status: "False".to_string(),
+            reason: CONDITION_POD_FAILED.to_string(),
+            message: "Pod failed".to_string(),
+            transition_time: None,
+        };
+        let pod = workload_pod(serde_json::json!({
+            "phase": "Failed",
+            "reason": CONDITION_POD_EVICTION
+        }));
+        enrich_pod_failed_condition_with_pod_status(
+            &mut sandbox,
+            Some(&controller_ready),
+            Some(&pod),
+        );
+        assert!(sandbox.status.is_none());
     }
 
     #[test]

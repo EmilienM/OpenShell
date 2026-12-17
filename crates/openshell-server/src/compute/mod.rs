@@ -33,6 +33,9 @@ use crate::tracing_bus::TracingLogBus;
 use futures::{Stream, StreamExt};
 #[cfg(any(unix, windows))]
 use hyper_util::rt::TokioIo;
+use openshell_core::driver_utils::{
+    CONDITION_POD_EVICTION, CONDITION_POD_FAILED, TERMINAL_KUBELET_POD_REASONS,
+};
 use openshell_core::extension_protocol::{
     ExtensionFamily, NegotiatedExtension, gateway_metadata, negotiate,
 };
@@ -6825,7 +6828,12 @@ impl ComputeRuntime {
                 return Ok(());
             }
         }
-        let restart = !has_specific_infrastructure_error(&existing)
+        // A supervisor-report exit on an eviction is still a main-process
+        // result: the restart policy applies as it does for PodFailed. An
+        // eviction Ready condition is a specific infrastructure error to
+        // the supersession checks, so carve out the kubelet reasons here.
+        let restart = (!has_specific_infrastructure_error(&existing)
+            || has_terminal_kubelet_ready_error(&existing))
             && existing
                 .spec
                 .as_ref()
@@ -7762,7 +7770,7 @@ fn apply_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: 
         status.main_process_instance_id = instance_id.to_string();
         status.exit_code = Some(exit_code);
     } else {
-        record_main_process_exit(sandbox, instance_id, exit_code);
+        record_main_process_exit(sandbox, instance_id, exit_code, false);
     }
     record_main_process_termination(sandbox, exit_code);
 }
@@ -7775,9 +7783,30 @@ fn record_main_process_termination(sandbox: &mut Sandbox, exit_code: i32) {
     );
 }
 
+/// Whether the Ready condition carries a terminal kubelet pod reason with
+/// status False. The kubelet's own verdict, not the canonical process
+/// result, is the message worth keeping in that case.
+fn has_terminal_kubelet_ready_error(sandbox: &Sandbox) -> bool {
+    sandbox.status.as_ref().is_some_and(|status| {
+        status.conditions.iter().any(|condition| {
+            condition.r#type == "Ready"
+                && condition.status.eq_ignore_ascii_case("false")
+                && is_terminal_kubelet_pod_reason(&condition.reason)
+        })
+    })
+}
+
 /// Record a final main-process result: `Completed` for exit code 0,
-/// otherwise `Error`.
-fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code: i32) {
+/// otherwise `Error`. When `preserve_ready` is set, the Ready condition is
+/// left untouched so a terminal kubelet pod reason and its message survive;
+/// the exit code, instance, phase, and cleared restart timers are recorded
+/// exactly as usual.
+fn record_main_process_exit(
+    sandbox: &mut Sandbox,
+    instance_id: &str,
+    exit_code: i32,
+    preserve_ready: bool,
+) {
     let status = sandbox.status.get_or_insert_with(SandboxStatus::default);
     status.main_process_instance_id = instance_id.to_string();
     status.exit_code = Some(exit_code);
@@ -7796,16 +7825,18 @@ fn record_main_process_exit(sandbox: &mut Sandbox, instance_id: &str, exit_code:
     };
     set_next_restart_at_ms(status, 0);
     set_main_process_started_at_ms(status, 0);
-    upsert_ready_condition(
-        &mut sandbox.status,
-        SandboxCondition {
-            r#type: "Ready".to_string(),
-            status: "False".to_string(),
-            reason: reason.to_string(),
-            message,
-            transition_time: None,
-        },
-    );
+    if !preserve_ready {
+        upsert_ready_condition(
+            &mut sandbox.status,
+            SandboxCondition {
+                r#type: "Ready".to_string(),
+                status: "False".to_string(),
+                reason: reason.to_string(),
+                message,
+                transition_time: None,
+            },
+        );
+    }
     sandbox.set_phase(phase as i32);
 }
 
@@ -7821,7 +7852,39 @@ fn has_specific_infrastructure_error(sandbox: &Sandbox) -> bool {
 /// Ready reasons a platform reports when the runtime itself stopped, rather
 /// than an infrastructure failure. A main-process result supersedes them.
 fn is_runtime_exit_reason(reason: &str) -> bool {
-    matches!(reason, "ContainerExited" | "PodFailed" | "PodSucceeded")
+    matches!(
+        reason,
+        "ContainerExited" | CONDITION_POD_FAILED | "PodSucceeded"
+    )
+}
+
+/// Kubelet `pod.status.reason` strings the Kubernetes driver surfaces into
+/// the Ready condition verbatim when enriching an infrastructure failure.
+///
+/// [`has_specific_infrastructure_error`] treats them as infrastructure
+/// failures, so a late supervisor main-process-exit report cannot supersede
+/// the condition. The driver-observed runtime termination resolves as the
+/// main-process result only for [`CONDITION_POD_EVICTION`]
+/// ([`is_eviction_reason`]); a supervisor main-process-exit report covers
+/// the other reasons.
+fn is_terminal_kubelet_pod_reason(reason: &str) -> bool {
+    TERMINAL_KUBELET_POD_REASONS
+        .iter()
+        .any(|candidate| reason.eq_ignore_ascii_case(candidate))
+}
+
+/// Kubelet `pod.status.reason` for an eviction, and nothing else.
+///
+/// Deliberately narrower than [`is_terminal_kubelet_pod_reason`]: the
+/// Kubernetes driver's `workload_runtime_termination` skips pods carrying a
+/// `deletionTimestamp`, so a driver-observed termination only ever arrives
+/// for kubelet-evicted pods (`Evicted` is stamped without a
+/// `deletionTimestamp` and stays observable until pod GC). Preempted and
+/// Shutdown pods are API-deleted or node-removed and produce no termination,
+/// so waiting for one here would wait forever. Their resolution, when it
+/// happens, comes from a supervisor main-process-exit report.
+fn is_eviction_reason(reason: &str) -> bool {
+    reason.eq_ignore_ascii_case(CONDITION_POD_EVICTION)
 }
 
 fn terminal_stop_exit_code(sandbox: &Sandbox) -> Option<i32> {
@@ -8856,7 +8919,8 @@ fn awaits_runtime_termination_result(sandbox: &Sandbox) -> bool {
         SandboxPhase::Error => status.conditions.iter().any(|condition| {
             condition.r#type == "Ready"
                 && condition.status.eq_ignore_ascii_case("false")
-                && is_runtime_exit_reason(&condition.reason)
+                && (is_runtime_exit_reason(&condition.reason)
+                    || is_eviction_reason(&condition.reason))
         }),
         _ => false,
     }
@@ -8898,8 +8962,13 @@ fn apply_runtime_termination(
             restart_ready_condition_after(&detail, restart_count, restart_delay_ms(restart_count)),
         );
     } else {
-        record_main_process_exit(sandbox, &instance_id, exit_code);
-        if exit_code != 0 {
+        // A Ready condition that carries a terminal kubelet pod reason (an
+        // eviction, preemption, or shutdown surfaced by the driver) keeps
+        // the kubelet's verdict: record the result without rewriting the
+        // condition.
+        let preserve_ready = has_terminal_kubelet_ready_error(sandbox);
+        record_main_process_exit(sandbox, &instance_id, exit_code, preserve_ready);
+        if exit_code != 0 && !preserve_ready {
             upsert_ready_condition(
                 &mut sandbox.status,
                 SandboxCondition {
@@ -10138,6 +10207,7 @@ mod tests {
     use super::*;
     use crate::policy_store::PolicyStoreExt;
     use futures::stream;
+    use openshell_core::driver_utils::CONDITION_POD_EVICTION;
     use openshell_core::proto::SandboxPolicy as PublicSandboxPolicy;
     use openshell_core::proto::compute::v1::{
         CreateSandboxResponse, DeleteSandboxResponse, GetCapabilitiesResponse, GetSandboxRequest,
@@ -10199,6 +10269,58 @@ mod tests {
             false,
             false,
         );
+        sandbox
+    }
+
+    // An eviction reported by the driver: the Kubernetes driver rewrites the
+    // controller's generic `PodFailed` verdict into the kubelet's own
+    // `Evicted` reason before the gateway sees the snapshot.
+    fn evicted_driver_sandbox() -> DriverSandbox {
+        let mut status = make_driver_status(make_driver_condition(
+            CONDITION_POD_EVICTION,
+            "The node was low on resource: memory.",
+        ));
+        status.runtime_termination = Some(DriverRuntimeTermination {
+            cause: DriverRuntimeTerminationCause::Evicted as i32,
+            exit_code: 143,
+            reason: CONDITION_POD_EVICTION.to_string(),
+            finished_at: None,
+            generation: "test-sb-1".to_string(),
+        });
+        DriverSandbox {
+            id: "sb-1".to_string(),
+            name: "sandbox-a".to_string(),
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
+    fn evicted_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
+        let mut sandbox = running_sandbox(policy);
+        apply_driver_snapshot(&mut sandbox, &evicted_driver_sandbox(), false, false);
+        sandbox
+    }
+
+    // A preemption reported by the driver: same shape as an eviction, but the
+    // kubelet stamps `Preempted`. A preempted pod is API-deleted or
+    // node-removed, so the driver never produces a runtime termination for it;
+    // only the Ready condition carries the reason.
+    fn preempted_driver_sandbox() -> DriverSandbox {
+        let status = make_driver_status(make_driver_condition(
+            "Preempted",
+            "The pod was preempted by a higher-priority pod.",
+        ));
+        DriverSandbox {
+            id: "sb-1".to_string(),
+            name: "sandbox-a".to_string(),
+            status: Some(status),
+            ..Default::default()
+        }
+    }
+
+    fn preempted_sandbox(policy: SandboxRestartPolicy) -> Sandbox {
+        let mut sandbox = running_sandbox(policy);
+        apply_driver_snapshot(&mut sandbox, &preempted_driver_sandbox(), false, false);
         sandbox
     }
 
@@ -13015,6 +13137,158 @@ mod tests {
         assert!(status.conditions.iter().any(|condition| {
             condition.r#type == "Ready" && condition.reason == "BackendResourceMissing"
         }));
+    }
+
+    #[test]
+    fn main_process_exit_preserves_an_eviction_error() {
+        let mut sandbox = error_sandbox_record("sb-1", "sandbox-a", CONDITION_POD_EVICTION);
+        sandbox
+            .status
+            .as_mut()
+            .unwrap()
+            .conditions
+            .iter_mut()
+            .find(|condition| condition.r#type == "Ready")
+            .unwrap()
+            .message = "The node was low on resource: memory.".to_string();
+        assert!(has_specific_infrastructure_error(&sandbox));
+        apply_main_process_exit(&mut sandbox, "instance-1", 143);
+
+        assert_eq!(
+            SandboxPhase::try_from(sandbox.phase()),
+            Ok(SandboxPhase::Error)
+        );
+        let status = sandbox.status.as_ref().unwrap();
+        assert_eq!(status.exit_code, Some(143));
+        assert_eq!(status.main_process_instance_id, "instance-1");
+        let ready = status
+            .conditions
+            .iter()
+            .find(|condition| condition.r#type == "Ready")
+            .unwrap();
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(
+            ready.message, "The node was low on resource: memory.",
+            "a late main-process exit must not erase the kubelet's eviction detail"
+        );
+
+        // The driver's eviction verdict is a terminal failure, not a transient one.
+        let driver_status = make_driver_status(make_driver_condition(
+            CONDITION_POD_EVICTION,
+            "The node was low on resource: memory.",
+        ));
+        assert_eq!(derive_phase(Some(&driver_status)), SandboxPhase::Error);
+    }
+
+    #[tokio::test]
+    async fn evicted_sandbox_resolves_the_driver_termination_and_restarts() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = evicted_sandbox(SandboxRestartPolicy::OnFailure);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(sandbox.status.as_ref().unwrap().exit_code, None);
+        // A driver-observed eviction termination resolves like PodFailed's:
+        // the restart policy applies to it.
+        assert!(awaits_runtime_termination_result(&sandbox));
+        assert!(has_specific_infrastructure_error(&sandbox));
+        runtime.store.put_message(&sandbox).await.unwrap();
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            evicted_driver_sandbox(),
+        )));
+
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        let status = stored.status.as_ref().unwrap();
+        assert_eq!(status.restart_count, 1);
+        assert_eq!(status.exit_code, Some(143));
+        assert_eq!(last_termination(&stored).reason, "Evicted");
+    }
+
+    #[tokio::test]
+    async fn evicted_sandbox_with_never_policy_records_the_exit_and_keeps_the_kubelet_reason() {
+        let driver = ControlledDriver::new();
+        let runtime = test_runtime(driver.clone()).await;
+        let sandbox = evicted_sandbox(SandboxRestartPolicy::Never);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(sandbox.status.as_ref().unwrap().exit_code, None);
+        assert!(awaits_runtime_termination_result(&sandbox));
+        runtime.store.put_message(&sandbox).await.unwrap();
+        driver.set_get_outcome(ControlledGetOutcome::Sandbox(Box::new(
+            evicted_driver_sandbox(),
+        )));
+
+        runtime.resolve_runtime_termination("sb-1").await.unwrap();
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Error as i32);
+        let status = stored.status.as_ref().unwrap();
+        assert_eq!(status.exit_code, Some(143));
+        assert_eq!(status.restart_count, 0);
+        // The kubelet's eviction detail stays in the Ready condition; a
+        // driver-observed termination must not replace it with the
+        // canonical main-process result.
+        let ready = ready_condition(&stored).expect("the eviction Ready condition is preserved");
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(ready.message, "The node was low on resource: memory.");
+        assert_ne!(ready.reason, "MainProcessFailed");
+        assert_eq!(last_termination(&stored).reason, "Evicted");
+    }
+
+    #[test]
+    fn suspension_snapshot_keeps_the_eviction_error() {
+        // The stored Error record is sticky: a Kubernetes stop's
+        // suspension snapshot arriving after the eviction must not
+        // overwrite the kubelet's reason or move the phase off Error.
+        let mut sandbox = evicted_sandbox(SandboxRestartPolicy::OnFailure);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+
+        apply_driver_snapshot(
+            &mut sandbox,
+            &suspended_driver_sandbox("sb-1", "sandbox-a"),
+            false,
+            false,
+        );
+
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        let ready = ready_condition(&sandbox).expect("the Error record keeps its Ready condition");
+        assert_eq!(ready.reason, CONDITION_POD_EVICTION);
+        assert_eq!(
+            ready.message, "The node was low on resource: memory.",
+            "a suspension snapshot must not erase the kubelet's eviction detail"
+        );
+    }
+
+    #[tokio::test]
+    async fn main_process_report_restarts_an_evicted_sandbox() {
+        let runtime = test_runtime(Arc::new(TestDriver::default())).await;
+        let sandbox = evicted_sandbox(SandboxRestartPolicy::OnFailure);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(sandbox.status.as_ref().unwrap().exit_code, None);
+        runtime.store.put_message(&sandbox).await.unwrap();
+
+        runtime
+            .report_main_process_exit("sb-1", "instance-1", 143)
+            .await
+            .unwrap();
+
+        let stored = stored_sandbox(&runtime).await;
+        assert_eq!(stored.phase(), SandboxPhase::Starting as i32);
+        let status = stored.status.as_ref().unwrap();
+        assert_eq!(status.restart_count, 1);
+        assert!(next_restart_at_ms(status) > 0);
+        assert_eq!(status.exit_code, Some(143));
+    }
+
+    #[test]
+    fn preempted_error_does_not_await_a_driver_termination_result() {
+        let sandbox = preempted_sandbox(SandboxRestartPolicy::OnFailure);
+        assert_eq!(sandbox.phase(), SandboxPhase::Error as i32);
+        assert_eq!(sandbox.status.as_ref().unwrap().exit_code, None);
+        // Preempted pods are API-deleted or node-removed, so the driver
+        // never produces the termination this resolution waits for; only
+        // Evicted qualifies.
+        assert!(has_terminal_kubelet_ready_error(&sandbox));
+        assert!(!awaits_runtime_termination_result(&sandbox));
     }
 
     #[test]

@@ -469,9 +469,14 @@ compute stop alone does not confirm that session cleanup finished.
 For a sandbox with `--restart-policy on-failure` or `always`, inspect
 `openshell sandbox get <name>` for the policy, exit code, restart count, and
 next restart time. `Last termination` keeps the latest result, such as an
-`OOMKilled` workload container, after a restart. On Kubernetes, `Error` with
-`PodFailed` resolves 30 seconds after the supervisor disconnects when
-Kubernetes reported that the agent container stopped; gateway logs show
+`OOMKilled` workload container, after a restart. On Kubernetes, an evicted
+workload Pod reports the kubelet's reason and message (for example `Evicted`)
+in the `Ready=False` condition; the restart policy applies to an evicted
+sandbox through the driver-observed termination resolution (or a supervisor
+exit report) just as it did for PodFailed, while the kubelet reason and
+message stay in the Ready condition for a sandbox without a restart policy.
+`Error` with `PodFailed` resolves 30 seconds after the supervisor disconnects
+when Kubernetes reported that the agent container stopped; gateway logs show
 `Sandbox runtime terminated without a main-process result`.
 `Starting` can mean the gateway is waiting for backoff or
 for a replacement supervisor. Check gateway logs for stop or start errors if

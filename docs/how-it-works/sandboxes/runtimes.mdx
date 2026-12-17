@@ -298,6 +298,8 @@ On Linux with a non-root gateway, the sandbox can create files in a read-write m
 
 The Kubernetes driver runs sandboxes as pods in a sandbox namespace. It requires the [Agent Sandbox](https://github.com/kubernetes-sigs/agent-sandbox) controller. Install the gateway with the Helm chart; see [Kubernetes setup](/kubernetes/setup).
 
+An evicted workload Pod surfaces the kubelet's reason and message (for example `Evicted`) in the sandbox's `Ready=False` condition instead of the generic `PodFailed`, so the CLI error and `openshell sandbox get` name the real cause; the restart policy applies to an evicted sandbox through the driver-observed termination resolution (or a supervisor exit report) just as it did for `PodFailed`, while the kubelet reason and message stay in the Ready condition for a sandbox without a restart policy.
+
 <Warning>
 The cluster CNI must enforce `NetworkPolicy` in every sandbox namespace. Without it, sandbox pods can bypass OpenShell network policy.
 

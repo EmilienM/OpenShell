@@ -42,8 +42,51 @@ pub fn openshell_sandbox_label_selector() -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Sandbox condition reason strings set by compute drivers.
+// Sandbox condition reason strings.
+//
+// The constants below are authored by compute drivers, except
+// [`CONDITION_POD_FAILED`] (the upstream agent-sandbox controller's verdict,
+// which the Kubernetes driver gates its enrichment on and never publishes
+// itself) and [`CONDITION_POD_EVICTION`] / [`TERMINAL_KUBELET_POD_REASONS`]
+// (kubelet `pod.status.reason` strings the enrichment surfaces verbatim into
+// the Ready condition).
 // ---------------------------------------------------------------------------
+
+/// Ready-condition reason published by the upstream agent-sandbox controller
+/// when the workload Pod fails.
+///
+/// Unlike the other constants in this section, this string is not set by a
+/// compute driver. The Kubernetes driver never publishes it: it gates its
+/// `PodFailed` enrichment on it and replaces it with the kubelet's own
+/// `pod.status.reason` (for example [`CONDITION_POD_EVICTION`]) whenever the
+/// failed Pod still carries one.
+pub const CONDITION_POD_FAILED: &str = "PodFailed";
+
+/// Kubelet `pod.status.reason` for a Pod evicted under resource pressure.
+///
+/// Stamped by the kubelet on the Pod object, not by a compute driver and not
+/// by the agent-sandbox controller. The Kubernetes driver surfaces it into
+/// the Ready condition verbatim when enriching a [`CONDITION_POD_FAILED`]
+/// condition, and tests and matchers use this constant instead of fresh
+/// literals.
+pub const CONDITION_POD_EVICTION: &str = "Evicted";
+
+/// Kubelet `pod.status.reason` strings that mark a Pod terminally failed.
+///
+/// Stamped by the kubelet on the Pod object, not by a compute driver and not
+/// by the agent-sandbox controller; the Kubernetes driver matches on these to
+/// admit a Pod whose phase still reads `Running` (the eviction grace window,
+/// where the kubelet has stamped `status.reason` but not flipped the phase
+/// yet) before enriching a [`CONDITION_POD_FAILED`] condition with the
+/// kubelet's own verdict.
+///
+/// Surfacing any of these reasons (or any other reason found on a `Failed`
+/// Pod) into the Ready condition is a terminal classification, not a
+/// transient one: the gateway classifies any Ready reason that is not on its
+/// transient denylist (`is_terminal_failure_reason` in `openshell-server`) as
+/// terminal.
+pub const TERMINAL_KUBELET_POD_REASONS: &[&str] =
+    &[CONDITION_POD_EVICTION, "Preempted", "Shutdown"];
 
 /// Ready-condition reason when a container exits on its own.
 ///

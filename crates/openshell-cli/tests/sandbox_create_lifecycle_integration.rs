@@ -10,6 +10,7 @@ use helpers::{Environment, build_ca, build_client_cert, build_server_cert};
 use openshell_bootstrap::load_last_sandbox;
 use openshell_cli::run;
 use openshell_cli::tls::TlsOptions;
+use openshell_core::driver_utils::CONDITION_POD_EVICTION;
 use openshell_core::proto::{
     AttachSandboxProviderRequest, AttachSandboxProviderResponse, CreateProviderRequest,
     CreateSandboxRequest, CreateSandboxTemplateRequest, CreateSshSessionRequest,
@@ -105,6 +106,12 @@ struct SandboxState {
     terminal_after_provisional_container_exit: Arc<AtomicBool>,
     provisional_container_exit_without_result: Arc<AtomicBool>,
     provisional_container_exit_sent: Arc<Notify>,
+    /// Notified when the fixture sends the evicted sandbox event.
+    evicted_sent: Arc<Notify>,
+    /// Report a terminal `Error` sandbox whose `Ready` condition names the
+    /// kubelet eviction reason, with no exit code and no canonical result
+    /// following.
+    terminal_evicted: Arc<AtomicBool>,
     ssh_session_failures_remaining: Arc<AtomicUsize>,
     ssh_session_requests: Arc<AtomicUsize>,
     ssh_requests_with_cached_bearer: Arc<AtomicUsize>,
@@ -737,6 +744,8 @@ impl OpenShell for TestOpenShell {
             .load(Ordering::SeqCst);
         let provisional_container_exit_sent =
             Arc::clone(&self.state.provisional_container_exit_sent);
+        let evicted_sent = Arc::clone(&self.state.evicted_sent);
+        let terminal_evicted = self.state.terminal_evicted.load(Ordering::SeqCst);
 
         tokio::spawn(async move {
             let mut provisioning = Sandbox {
@@ -801,12 +810,35 @@ impl OpenShell for TestOpenShell {
                 ready.message = "Sandbox container exited".to_string();
             }
 
+            let mut evicted = error.clone();
+            if let Some(ready) = evicted
+                .status
+                .as_mut()
+                .and_then(|status| status.conditions.first_mut())
+            {
+                ready.reason = CONDITION_POD_EVICTION.to_string();
+                ready.message = "The node was low on resource: memory. Threshold quantity: 100Mi, available: 0Ki.".to_string();
+            }
+
             let _ = tx
                 .send(Ok(SandboxStreamEvent {
                     payload: Some(sandbox_stream_event::Payload::Sandbox(provisioning)),
                     cursor: String::new(),
                 }))
                 .await;
+            if terminal_evicted {
+                let _ = tx
+                    .send(Ok(SandboxStreamEvent {
+                        payload: Some(sandbox_stream_event::Payload::Sandbox(evicted)),
+                        cursor: String::new(),
+                    }))
+                    .await;
+                evicted_sent.notify_waiters();
+                // Keep the stream open: a client that waits out the provisional
+                // container-exit reconciliation deadline would block here.
+                std::future::pending::<()>().await;
+                return;
+            }
             if terminal_after_provisional_container_exit
                 || provisional_container_exit_without_result
             {
@@ -2797,6 +2829,64 @@ async fn sandbox_create_bounds_provisional_container_exit_reconciliation() {
         "provisional container exit returned before reconciliation: {reconciliation_elapsed:?}"
     );
     assert!(deleted_names(&server).await.is_empty());
+    }).await;
+}
+
+#[tokio::test]
+async fn sandbox_create_fails_fast_on_eviction_reason() {
+    let server = run_server().await;
+    server
+        .openshell
+        .state
+        .terminal_evicted
+        .store(true, Ordering::SeqCst);
+    let fake_ssh_dir = helpers::tempdir().unwrap();
+    let xdg_dir = helpers::tempdir().unwrap();
+
+    test_env(&fake_ssh_dir, &xdg_dir).run_async(async {
+    let tls = test_tls(&server);
+    install_fake_ssh(&fake_ssh_dir);
+
+    let evicted_sent = server.openshell.state.evicted_sent.notified();
+    tokio::pin!(evicted_sent);
+    let command = ["echo".into(), "OK".into()];
+    let create = run::sandbox_create(
+        &server.endpoint,
+        "openshell",
+        run::SandboxCreateConfig {
+            name: Some("evicted-workload"),
+            command: &command,
+            ..test_config()
+        },
+        "default",
+        &tls,
+    );
+    tokio::pin!(create);
+
+    tokio::select! {
+        () = &mut evicted_sent => {}
+        result = &mut create => panic!("sandbox create returned before the evicted snapshot was observed: {result:?}"),
+    }
+    let create_started = Instant::now();
+    let result = tokio::time::timeout(Duration::from_secs(10), &mut create)
+        .await
+        .expect("an evicted sandbox must not wait for the provisional exit reconciliation deadline");
+    let elapsed = create_started.elapsed();
+
+    let err = result.expect_err("an eviction error must fail sandbox create");
+
+    let rendered = err.to_string();
+    let expected = format!(
+        "{CONDITION_POD_EVICTION}: The node was low on resource: memory. Threshold quantity: 100Mi, available: 0Ki."
+    );
+    assert!(
+        rendered.contains(&expected),
+        "unexpected error: {rendered}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "sandbox create waited for the provisional container exit reconciliation: {elapsed:?}"
+    );
     }).await;
 }
 
